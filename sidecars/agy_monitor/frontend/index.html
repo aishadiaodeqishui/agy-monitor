@@ -1799,6 +1799,19 @@
                   <span data-i18n="prompt.importBtn">导入 .md</span>
                 </button>
                 <button
+                  class="prompt-manage-btn"
+                  id="promptManageBtn"
+                  type="button"
+                  title="管理已导入的自定义规则预设"
+                  data-i18n-title="prompt.manageTitle"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M2.5 4h11M2.5 8h11M2.5 12h11M5.5 2.6v2.8M10.5 6.6v2.8M6.5 10.6v2.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+                  </svg>
+                  <span data-i18n="prompt.manageBtn">管理</span>
+                  <span class="prompt-manage-count" id="promptManageCount" hidden>0</span>
+                </button>
+                <button
                   class="prompt-help-btn"
                   id="promptHelpBtn"
                   type="button"
@@ -2385,6 +2398,42 @@
         </div>
         <div class="modal-footer">
           <button class="modal-primary-btn" id="promptHelpOkBtn" type="button" data-modal-close data-i18n="common.gotIt">我知道了</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 弹窗一之二：自定义全局 Rules 预设管理 -->
+    <div class="modal-overlay" id="promptManageModal" hidden role="dialog" aria-modal="true" aria-labelledby="promptManageTitle">
+      <div class="modal-backdrop" id="promptManageBackdrop" data-manage-modal-close></div>
+      <div class="modal-dialog prompt-manage-dialog">
+        <div class="modal-header">
+          <div class="prompt-manage-title-group">
+            <h3 class="modal-title" id="promptManageTitle" data-i18n="promptManage.title">自定义 Rules 预设管理</h3>
+            <span class="prompt-manage-badge" id="promptManageTotalBadge">0</span>
+          </div>
+          <button class="modal-close-btn" id="promptManageCloseBtn" type="button" data-manage-modal-close aria-label="关闭" data-i18n-aria="common.close">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+        <div class="prompt-manage-toolbar">
+          <label class="prompt-manage-overwrite-toggle" title="导入同名 .md 文件时直接更新已有预设，避免产生多个重名版本" data-i18n-title="promptManage.overwriteHint">
+            <input type="checkbox" id="promptOverwriteToggle" />
+            <span data-i18n="promptManage.overwriteSameFile">同名 .md 导入时覆盖旧版</span>
+          </label>
+          <div class="prompt-manage-toolbar-actions">
+            <button class="prompt-manage-tool-btn" id="promptManageImportBtn" type="button" data-i18n="prompt.importBtn">导入 .md</button>
+            <button class="prompt-manage-tool-btn is-danger" id="promptClearUnusedBtn" type="button" data-i18n="promptManage.clearUnused">清理未启用</button>
+          </div>
+        </div>
+        <div class="modal-body prompt-manage-body" id="promptManageList"></div>
+        <div class="modal-footer prompt-manage-footer">
+          <div class="prompt-manage-storage" id="promptManageStorageWrap" hidden>
+            <span class="prompt-manage-storage-label" data-i18n="promptManage.storageFile">存储文件</span>
+            <code class="prompt-manage-storage-path" id="promptManageStoragePath"></code>
+          </div>
+          <button class="modal-primary-btn" id="promptManageDoneBtn" type="button" data-manage-modal-close data-i18n="common.close">关闭</button>
         </div>
       </div>
     </div>

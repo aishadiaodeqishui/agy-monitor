@@ -957,6 +957,8 @@ export function createStorage(paths) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const content = typeof item.content === 'string' ? item.content : '';
+      const createdAt = Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now();
+      const updatedAt = Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : createdAt;
       out.push({
         id,
         name: sanitizeDisplayName(item.name || item.filename, id),
@@ -966,7 +968,8 @@ export function createStorage(paths) {
         tokens: Number.isFinite(Number(item.tokens)) ? Number(item.tokens) : 0,
         bytes: Buffer.byteLength(content, 'utf8'),
         builtin: false,
-        createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now(),
+        createdAt,
+        updatedAt,
       });
     }
     return out;
@@ -1514,7 +1517,7 @@ export function createStorage(paths) {
       });
     },
 
-    async addCustomPreset({ id, name, filename, content, sanitizedContent, tokens }) {
+    async addCustomPreset({ id, name, filename, content, sanitizedContent, tokens, overwriteExisting = false }) {
       return enqueue('customPresets', async () => {
         const { data } = await readJsonSafe(paths.customPresetsFile, { throwOnIoError: true });
         const current = normalizeCustomPresets(data);
@@ -1524,8 +1527,24 @@ export function createStorage(paths) {
             : typeof content === 'string'
               ? content
               : '';
-        const presetId = typeof id === 'string' && id.trim() ? id.trim() : makeSlugId('custom-md');
-        const cleanFilename = filename ? path.basename(String(filename)) : `${presetId}.md`;
+        const explicitId = typeof id === 'string' && id.trim() ? id.trim() : '';
+        const rawFilename = filename ? path.basename(String(filename)) : '';
+        let matchedExisting = explicitId ? current.find((p) => p.id === explicitId) || null : null;
+        if (!matchedExisting && overwriteExisting && rawFilename) {
+          const lowerFile = rawFilename.toLowerCase();
+          for (const item of current) {
+            if (String(item.filename || '').toLowerCase() !== lowerFile) continue;
+            if (
+              !matchedExisting ||
+              (item.updatedAt || item.createdAt || 0) >= (matchedExisting.updatedAt || matchedExisting.createdAt || 0)
+            ) {
+              matchedExisting = item;
+            }
+          }
+        }
+        const presetId = explicitId || matchedExisting?.id || makeSlugId('custom-md');
+        const cleanFilename = rawFilename || matchedExisting?.filename || `${presetId}.md`;
+        const now = Date.now();
         const entry = {
           id: presetId,
           name: sanitizeDisplayName(name || cleanFilename.replace(/\.(md|markdown)$/i, ''), cleanFilename),
@@ -1535,13 +1554,36 @@ export function createStorage(paths) {
           tokens: Number.isFinite(Number(tokens)) ? Number(tokens) : 0,
           bytes: Buffer.byteLength(finalContent, 'utf8'),
           builtin: false,
-          createdAt: Date.now(),
+          createdAt: matchedExisting?.createdAt ?? now,
+          updatedAt: now,
         };
 
         const filtered = current.filter((p) => p.id !== presetId);
         filtered.push(entry);
         await atomicWriteJson(paths.customPresetsFile, filtered);
         return entry;
+      });
+    },
+
+    async renameCustomPreset(presetId, nextName) {
+      return enqueue('customPresets', async () => {
+        const targetId = String(presetId ?? '').trim();
+        const cleanedName = sanitizeDisplayName(nextName, '');
+        if (!targetId) return { renamed: false, reason: 'presetId 不能为空' };
+        if (!cleanedName) return { renamed: false, reason: '预设名称不能为空' };
+        const { data } = await readJsonSafe(paths.customPresetsFile, { throwOnIoError: true });
+        const current = normalizeCustomPresets(data);
+        const idx = current.findIndex((p) => p.id === targetId);
+        if (idx < 0) return { renamed: false, notFound: true, id: targetId };
+        const updated = {
+          ...current[idx],
+          name: cleanedName,
+          updatedAt: Date.now(),
+        };
+        const next = current.slice();
+        next[idx] = updated;
+        await atomicWriteJson(paths.customPresetsFile, next);
+        return { renamed: true, preset: updated, presets: next };
       });
     },
 
@@ -1553,6 +1595,34 @@ export function createStorage(paths) {
         const remaining = current.filter((p) => p.id !== targetId);
         await atomicWriteJson(paths.customPresetsFile, remaining);
         return { deleted: remaining.length < current.length, id: targetId };
+      });
+    },
+
+    async deleteCustomPresets(presetIds = []) {
+      return enqueue('customPresets', async () => {
+        const idSet = new Set(
+          (Array.isArray(presetIds) ? presetIds : [presetIds])
+            .map((v) => String(v ?? '').trim())
+            .filter(Boolean),
+        );
+        const { data } = await readJsonSafe(paths.customPresetsFile, { throwOnIoError: true });
+        const current = normalizeCustomPresets(data);
+        if (idSet.size === 0) {
+          return { deletedIds: [], remaining: current };
+        }
+        const deletedIds = [];
+        const remaining = [];
+        for (const item of current) {
+          if (idSet.has(item.id)) {
+            deletedIds.push(item.id);
+          } else {
+            remaining.push(item);
+          }
+        }
+        if (deletedIds.length > 0) {
+          await atomicWriteJson(paths.customPresetsFile, remaining);
+        }
+        return { deletedIds, remaining };
       });
     },
 

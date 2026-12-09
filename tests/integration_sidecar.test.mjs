@@ -459,6 +459,73 @@ test('SidecarServer E2E: X-Sidecar-Token auth, Follow Latest anti-hijack, legacy
   assert.ok(cleanImport.rulesTokens > 0);
   assert.ok(fs.readFileSync(handle.paths.rulesFile, 'utf8').includes('团队编码约定'));
 
+  // 6b. Custom preset management: replaceExisting overwrite, rename, clearUnused, and active delete fallback
+  const secondImport = await (
+    await jsonPost('/api/prompts/import', {
+      filename: 'extra-rule.md',
+      content: '# 额外规范\n- 严禁盲猜。\n',
+    })
+  ).json();
+  assert.equal(secondImport.ok, true);
+
+  const prefsWithCustom = await (await fetch(base + '/api/preferences')).json();
+  assert.equal(prefsWithCustom.customPresetsFile, handle.paths.customPresetsFile);
+  assert.equal(
+    prefsWithCustom.prompts.filter((p) => p.group === 'custom').length,
+    2,
+  );
+
+  // Overwrite same filename in place without duplicating
+  const replacedImport = await (
+    await jsonPost('/api/prompts/import', {
+      filename: 'team-style.md',
+      content: '# 团队编码约定 v2\n- 强制单测。\n',
+      replaceExisting: true,
+    })
+  ).json();
+  assert.equal(replacedImport.ok, true);
+  assert.equal(replacedImport.replaced, true);
+  assert.equal(replacedImport.preset.id, cleanImport.preset.id);
+  assert.equal(
+    replacedImport.prompts.filter((p) => p.group === 'custom').length,
+    2,
+  );
+  assert.ok(fs.readFileSync(handle.paths.rulesFile, 'utf8').includes('团队编码约定 v2'));
+
+  // Rename custom preset (and reject builtin rename)
+  const badRenameRes = await jsonPost('/api/prompts/rename', { presetId: 'official', name: 'Hack' });
+  assert.equal(badRenameRes.status, 400);
+  const renameRes = await (
+    await jsonPost('/api/prompts/rename', {
+      presetId: cleanImport.preset.id,
+      name: '团队规范（最新版）',
+    })
+  ).json();
+  assert.equal(renameRes.ok, true);
+  assert.equal(renameRes.preset.name, '团队规范（最新版）');
+
+  // Clear unused custom presets keeps only currently active custom preset
+  const clearUnusedRes = await (
+    await jsonPost('/api/prompts/delete', { clearUnused: true })
+  ).json();
+  assert.equal(clearUnusedRes.ok, true);
+  assert.equal(clearUnusedRes.deletedCount, 1);
+  assert.deepEqual(clearUnusedRes.deletedIds, [secondImport.preset.id]);
+  assert.equal(clearUnusedRes.fallbackToOfficial, false);
+  assert.equal(clearUnusedRes.activePromptId, cleanImport.preset.id);
+
+  // Deleting builtin fails with 400; deleting active custom preset reverts to official & clears rules/AGENTS.md
+  const badDelRes = await jsonPost('/api/prompts/delete', { presetId: 'official' });
+  assert.equal(badDelRes.status, 400);
+  const delActiveRes = await (
+    await jsonPost('/api/prompts/delete', { presetId: cleanImport.preset.id })
+  ).json();
+  assert.equal(delActiveRes.ok, true);
+  assert.equal(delActiveRes.fallbackToOfficial, true);
+  assert.equal(delActiveRes.activePromptId, 'official');
+  assert.equal(delActiveRes.prompts.filter((p) => p.group === 'custom').length, 0);
+  assert.equal(fs.readFileSync(handle.paths.rulesFile, 'utf8').includes('团队编码约定'), false);
+
   // 7. Favorites with favoriteTitles, model default -> upstream matches, backdrop status/prepare
   const favRes = await (
     await jsonPost('/api/sessions/favorites', {

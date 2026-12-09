@@ -409,7 +409,7 @@ test('late-step grace reconciliation, two-hop split deduction, steady concurrent
 });
 
 test('LS vs statusLine identity conflict, no cross-source email borrowing, stale GET vs Save race, focused-editor account switch, passiveOnly cleanup, and 110x100 wrapping', async () => {
-  const env = createTestEnv('agy-family-e2e-', Date.UTC(2026, 11, 8, 12, 0, 0));
+  const env = createTestEnv('agy-family-e2e-', Date.now() - 10 * 60_000);
   try {
     let t = env.baseMs;
     const lsCachedEmail = 'alice@example.com';

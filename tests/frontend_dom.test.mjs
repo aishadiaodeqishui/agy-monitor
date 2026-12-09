@@ -2607,6 +2607,181 @@ test('Other tab restores Global Rules selector, preset switching, help modal, an
   assert.equal(promptHelpModal.hidden, true);
 });
 
+test('createModelAndPrompt manages custom presets: preview, rename, dropdown quick delete with fallback, and clear unused', async (t) => {
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+  const { document } = createMiniDom(html);
+  const prevGlobals = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = document;
+  globalThis.window = {
+    sidecar: { fetch: async () => ({ ok: true, status: 200, async json() { return { ok: true }; } }) },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let serverPrompts = [
+    { id: 'official', name: '官方原版', group: 'preset', rulesTokens: 0, builtin: true },
+    {
+      id: 'custom-v1',
+      name: '规范',
+      filename: 'rules-v1.md',
+      content: '# 规范\n<script>alert(1)</script>\n第一版内容',
+      bytes: 48,
+      createdAt: Date.UTC(2026, 11, 8, 10, 0),
+      updatedAt: Date.UTC(2026, 11, 8, 10, 0),
+      group: 'custom',
+      tokens: 32,
+      builtin: false,
+    },
+    {
+      id: 'custom-v2',
+      name: '规范',
+      filename: 'rules-v2.md',
+      content: '# 规范\n第二版内容',
+      bytes: 36,
+      createdAt: Date.UTC(2026, 11, 9, 12, 30),
+      updatedAt: Date.UTC(2026, 11, 9, 12, 30),
+      group: 'custom',
+      tokens: 64,
+      builtin: false,
+    },
+  ];
+  let serverActiveId = 'custom-v2';
+  const calls = [];
+
+  const { createModelAndPrompt } = await import(
+    pathToFileURL(path.join(FRONTEND_DIR, 'components', 'model_and_prompt.js')).href
+  );
+  const comp = createModelAndPrompt({
+    apiFetch: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(String(opts.body)) : {};
+      calls.push({ url, body });
+      if (url === '/api/prompts/rename') {
+        serverPrompts = serverPrompts.map((p) =>
+          p.id === body.presetId ? { ...p, name: body.name, updatedAt: Date.now() } : p,
+        );
+        const preset = serverPrompts.find((p) => p.id === body.presetId);
+        return { ok: true, status: 200, async json() { return { ok: true, preset, prompts: serverPrompts }; } };
+      }
+      if (url === '/api/prompts/delete') {
+        let deletedIds = [];
+        if (body.clearUnused) {
+          deletedIds = serverPrompts
+            .filter((p) => p.group === 'custom' && p.id !== serverActiveId)
+            .map((p) => p.id);
+        } else if (body.presetId) {
+          deletedIds = [body.presetId];
+        }
+        const delSet = new Set(deletedIds);
+        serverPrompts = serverPrompts.filter((p) => !delSet.has(p.id));
+        const fallbackToOfficial = delSet.has(serverActiveId);
+        if (fallbackToOfficial) serverActiveId = 'official';
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              deletedIds,
+              deletedCount: deletedIds.length,
+              activePromptId: serverActiveId,
+              fallbackToOfficial,
+              rulesTokens: fallbackToOfficial ? 0 : undefined,
+              prompts: serverPrompts,
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
+    t: (k) => k,
+  });
+
+  t.after(() => {
+    comp.destroy();
+    globalThis.document = prevGlobals.document;
+    globalThis.window = prevGlobals.window;
+  });
+
+  comp.update({
+    activePromptId: serverActiveId,
+    prompts: serverPrompts,
+    customPresetsFile: 'C:\\Users\\demo\\.gemini\\antigravity\\plugin_data\\agy-monitor\\presets_custom.json',
+  });
+
+  const manageBtn = document.getElementById('promptManageBtn');
+  const manageCount = document.getElementById('promptManageCount');
+  const manageModal = document.getElementById('promptManageModal');
+  const manageList = document.getElementById('promptManageList');
+  const storagePath = document.getElementById('promptManageStoragePath');
+  const promptBtn = document.getElementById('promptSelectBtn');
+  const promptDropdown = document.getElementById('promptDropdown');
+  const promptActiveName = document.getElementById('promptActiveName');
+
+  assert.equal(manageCount.hidden, false);
+  assert.equal(manageCount.textContent, '2');
+
+  // Open dropdown: custom group shows filename distinction & non-nested action buttons
+  promptBtn.click();
+  const v2Opt = promptDropdown.querySelector('[data-prompt-id="custom-v2"]');
+  assert.ok(v2Opt);
+  assert.ok(v2Opt.textContent.includes('rules-v2.md'));
+  assert.equal(v2Opt.querySelector('[data-prompt-delete-id]'), null);
+  assert.ok(promptDropdown.querySelector('[data-prompt-delete-id="custom-v2"]'));
+
+  // Open Manage modal, check storage path, preview content, rename v1, clear unused
+  manageBtn.click();
+  assert.equal(manageModal.hidden, false);
+  assert.equal(promptDropdown.hidden, true);
+  assert.ok(storagePath.textContent.includes('presets_custom.json'));
+
+  // Toggle preview on v1
+  const previewBtn = manageList.querySelector('[data-manage-preview-id="custom-v1"]');
+  assert.ok(previewBtn);
+  previewBtn.click();
+  const previewPre = manageList.querySelector('[data-manage-preview-body="custom-v1"]');
+  assert.ok(previewPre);
+  assert.ok(previewPre.textContent.includes('第一版内容'));
+
+  // Inline rename v1
+  manageList.querySelector('[data-manage-rename-id="custom-v1"]').click();
+  const renameInput = manageList.querySelector('[data-rename-input-id="custom-v1"]');
+  assert.ok(renameInput);
+  renameInput.value = '规范-旧版归档';
+  manageList.querySelector('[data-rename-save-id="custom-v1"]').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls[0], {
+    url: '/api/prompts/rename',
+    body: { presetId: 'custom-v1', name: '规范-旧版归档' },
+  });
+  assert.ok(manageList.textContent.includes('规范-旧版归档'));
+
+  // Clear unused uses 2-click armed confirm
+  const clearUnusedBtn = document.getElementById('promptClearUnusedBtn');
+  clearUnusedBtn.click();
+  assert.equal(calls.length, 1);
+  assert.equal(clearUnusedBtn.classList.contains('is-armed'), true);
+  clearUnusedBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls[1], { url: '/api/prompts/delete', body: { clearUnused: true } });
+  assert.equal(manageCount.textContent, '1');
+  assert.equal(manageList.querySelector('[data-manage-preset-id="custom-v1"]'), null);
+
+  // Close manage modal, then use dropdown quick-delete (2-click armed) on active custom-v2 -> reverts to official
+  document.getElementById('promptManageDoneBtn').click();
+  assert.equal(manageModal.hidden, true);
+
+  promptBtn.click();
+  promptDropdown.querySelector('[data-prompt-delete-id="custom-v2"]').click();
+  assert.equal(calls.length, 2);
+  const armedDelBtn = promptDropdown.querySelector('[data-prompt-delete-id="custom-v2"]');
+  assert.equal(armedDelBtn.classList.contains('is-armed'), true);
+  armedDelBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls[2], { url: '/api/prompts/delete', body: { presetId: 'custom-v2' } });
+  assert.equal(manageCount.hidden, true);
+  assert.equal(promptActiveName.textContent, '官方原版');
+});
+
 test('createTokenUsage renders Option B per-model safety-* rows without polluting top-right USD total', async (t) => {
   const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
   const { document } = createMiniDom(html);

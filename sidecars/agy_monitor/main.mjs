@@ -3141,6 +3141,7 @@ export function createMonitorHandlers({
       notifyStatus: resolvedAlertNotifier.getLastWebhookStatus(),
       quotaCompliance,
       prompts: [...BUILTIN_PRESETS, ...customPresets],
+      customPresetsFile: resolvedPaths.customPresetsFile,
       themeState: {
         ...themes,
         hostThemeSynced: false,
@@ -3208,21 +3209,38 @@ export function createMonitorHandlers({
       };
     }
 
+    const overwriteId = typeof data.overwriteId === 'string' ? data.overwriteId.trim() : '';
+    const replaceExisting = Boolean(data.replaceExisting);
+    const existingCustom = await store.getCustomPresets();
+    if (overwriteId) {
+      if (BUILTIN_PRESETS.some((p) => p.id === overwriteId)) {
+        return errorResponse(ResponseCtor, 400, '内置预设不支持覆盖');
+      }
+      if (!existingCustom.some((p) => p.id === overwriteId)) {
+        return errorResponse(ResponseCtor, 404, '未找到要覆盖的自定义规则预设');
+      }
+    }
+
+    const matchedByFile =
+      !overwriteId && replaceExisting
+        ? existingCustom.find(
+            (p) => String(p.filename || '').toLowerCase() === cleanFilename.toLowerCase(),
+          )
+        : null;
+    const willReplace = Boolean(overwriteId || matchedByFile);
+
     const displayName =
       typeof data.name === 'string' && data.name.trim()
         ? data.name.trim().slice(0, 80)
         : deriveMarkdownTitle(inspection.sanitized, cleanFilename);
     const tokens = estimateTokens(inspection.sanitized);
 
-    const saved = await store.addCustomPreset({
-      name: displayName,
-      filename: cleanFilename,
-      sanitizedContent: inspection.sanitized,
-      tokens,
-    });
-
     const currentPrefs = await store.getPrefs();
-    const applied = await applyRulesPreset(resolvedPaths, saved, { boost: currentPrefs.boost });
+    const applied = await applyRulesPreset(
+      resolvedPaths,
+      { id: overwriteId || matchedByFile?.id || 'custom-pending', content: inspection.sanitized },
+      { boost: currentPrefs.boost },
+    );
     if (!applied.ok || applied.blocked) {
       return {
         ok: false,
@@ -3232,12 +3250,116 @@ export function createMonitorHandlers({
       };
     }
 
+    const saved = await store.addCustomPreset({
+      id: overwriteId || undefined,
+      name: displayName,
+      filename: cleanFilename,
+      sanitizedContent: inspection.sanitized,
+      tokens,
+      overwriteExisting: replaceExisting,
+    });
+
     await store.updatePrefs({ activePromptId: saved.id });
+    const latestCustom = await store.getCustomPresets();
     return {
       ok: true,
       preset: saved,
+      replaced: willReplace,
+      activePromptId: saved.id,
       rulesTokens: applied.tokens,
+      prompts: [...BUILTIN_PRESETS, ...latestCustom],
       warnings: [...(inspection.warnings || []), ...(applied.warnings || [])],
+    };
+  });
+
+  register('POST', '/api/prompts/rename', async (data = {}) => {
+    const presetId = typeof data.presetId === 'string' ? data.presetId.trim() : '';
+    const nextName = typeof data.name === 'string' ? data.name.trim() : '';
+    if (!presetId) {
+      return errorResponse(ResponseCtor, 400, 'presetId 不能为空');
+    }
+    if (!nextName) {
+      return errorResponse(ResponseCtor, 400, '预设名称不能为空');
+    }
+    if (BUILTIN_PRESETS.some((p) => p.id === presetId)) {
+      return errorResponse(ResponseCtor, 400, '内置预设不支持重命名');
+    }
+
+    const res = await store.renameCustomPreset(presetId, nextName);
+    if (res.notFound) {
+      return errorResponse(ResponseCtor, 404, '未找到指定的自定义规则预设');
+    }
+    if (!res.renamed) {
+      return errorResponse(ResponseCtor, 400, res.reason || '重命名自定义规则失败');
+    }
+
+    return {
+      ok: true,
+      preset: res.preset,
+      prompts: [...BUILTIN_PRESETS, ...(res.presets || [])],
+    };
+  });
+
+  register('POST', '/api/prompts/delete', async (data = {}) => {
+    const builtinIds = new Set(BUILTIN_PRESETS.map((p) => p.id));
+    const currentPrefs = await store.getPrefs();
+    const customPresets = await store.getCustomPresets();
+
+    let targetIds = [];
+    if (data.clearUnused === true) {
+      targetIds = customPresets
+        .filter((p) => p.id !== currentPrefs.activePromptId)
+        .map((p) => p.id);
+    } else if (Array.isArray(data.presetIds)) {
+      const requested = data.presetIds
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
+      if (requested.some((id) => builtinIds.has(id))) {
+        return errorResponse(ResponseCtor, 400, '内置预设不支持删除');
+      }
+      const customIdSet = new Set(customPresets.map((p) => p.id));
+      targetIds = requested.filter((id) => customIdSet.has(id));
+    } else {
+      const presetId = typeof data.presetId === 'string' ? data.presetId.trim() : '';
+      if (!presetId) {
+        return errorResponse(ResponseCtor, 400, 'presetId 不能为空');
+      }
+      if (builtinIds.has(presetId)) {
+        return errorResponse(ResponseCtor, 400, '内置预设不支持删除');
+      }
+      if (!customPresets.some((p) => p.id === presetId)) {
+        return errorResponse(ResponseCtor, 404, '未找到指定的自定义规则预设');
+      }
+      targetIds = [presetId];
+    }
+
+    const { deletedIds, remaining } = await store.deleteCustomPresets(targetIds);
+    let nextActivePromptId = currentPrefs.activePromptId;
+    let fallbackToOfficial = false;
+    let nextRulesTokens;
+
+    if (deletedIds.includes(currentPrefs.activePromptId)) {
+      const officialPreset = BUILTIN_PRESETS[0];
+      const applied = await applyRulesPreset(resolvedPaths, officialPreset, {
+        boost: currentPrefs.boost,
+      });
+      if (!applied.ok || applied.blocked) {
+        return errorResponse(ResponseCtor, 500, applied.reason || '回退官方原版规则失败');
+      }
+      nextActivePromptId = officialPreset.id;
+      fallbackToOfficial = true;
+      nextRulesTokens = applied.tokens;
+      await store.updatePrefs({ activePromptId: officialPreset.id });
+    }
+
+    return {
+      ok: true,
+      deletedIds,
+      deletedCount: deletedIds.length,
+      activePromptId: nextActivePromptId,
+      fallbackToOfficial,
+      ...(typeof nextRulesTokens === 'number' ? { rulesTokens: nextRulesTokens } : {}),
+      prompts: [...BUILTIN_PRESETS, ...remaining],
     };
   });
 
