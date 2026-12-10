@@ -28,6 +28,7 @@ const COMPONENT_EXPORTS = [
   ['theme_studio.js', 'createThemeStudio'],
   ['changelog_modal.js', 'createChangelogModal'],
   ['memory_modal.js', 'createMemoryModal'],
+  ['session_transfer_modal.js', 'createSessionTransferModal'],
 ];
 
 const I18N_EXPORTS = [
@@ -132,6 +133,7 @@ export async function buildFrontendBundle(frontendDir) {
       `  const { createThemeStudio } = __mods.theme_studio;\n` +
       `  const { createChangelogModal } = __mods.changelog_modal;\n` +
       `  const { createMemoryModal } = __mods.memory_modal;\n` +
+      `  const { createSessionTransferModal } = __mods.session_transfer_modal;\n` +
       `${appBody}\n` +
       `  if (typeof window !== "undefined") { window.__agyMonitorMount = mountMonitorApp; }\n` +
       `})();`,

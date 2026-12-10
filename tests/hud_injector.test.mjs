@@ -754,7 +754,7 @@ test('hud_injector: scanLayers pauses when document.hidden, rescans on visibilit
   vm.runInContext(scriptSrc, fakeWin);
   fakeWin.__agyMonitorWallpaper.apply('html { color: #fff; }');
 
-  assert.equal(fakeWin.__agyMonLayerEngine.version, 11);
+  assert.equal(fakeWin.__agyMonLayerEngine.version, 12);
   assert.equal(fakeWin.__agyMonLayerEngine.throttleMs, 350);
   const initialCalls = elementsFromPointCalls;
   assert.ok(initialCalls > 0, 'initial visible apply should scan once');
@@ -1681,7 +1681,7 @@ test('hud_injector: composer popups prevent nested double borders, never leak li
   const wpEngineSrc = buildNativeWallpaperEngineScript();
   assert.doesNotThrow(() => new Function(wpEngineSrc), 'native wallpaper engine script must compile cleanly');
   assert.match(wpEngineSrc, /engineTag/, 'wallpaper engine must hot-reload on engineTag upgrade');
-  assert.match(wpEngineSrc, /version:\s*11/, 'layer engine must bump to version 11 to replace stale v10 instances live');
+  assert.match(wpEngineSrc, /version:\s*12/, 'layer engine must bump to version 12 to replace stale v11 instances live');
   assert.match(wpEngineSrc, /\[data-agy-composer-popup="1"\]/, 'wallpaper PROTECT_SEL must protect composer popups');
   assert.match(wpEngineSrc, /\[data-testid="model-selector-panel"\]/, 'wallpaper PROTECT_SEL must protect model selector');
   assert.match(wpEngineSrc, /parseInt\(st\.zIndex,\s*10\)\s*>=\s*20/, 'wallpaper evaluateNode must protect floating popovers/submenus');
@@ -1740,4 +1740,253 @@ test('hud_injector: light-mode host detection avoids composer self-poisoning, li
   assert.match(rendererSrc, /:host\(\[data-theme="light"\]\)\s+\.ux-continue-pill/);
   assert.match(rendererSrc, /function resolveHudAccent\(hex,\s*isLight\)/);
   assert.match(rendererSrc, /function pickQuotaColor\(pct,\s*isLight\)/);
+});
+
+test('hud_injector: three-layer [data-browser-hole] wallpaper cutout preserves underlying WebContentsView visibility', () => {
+  for (const liteMode of [false, true]) {
+    const wpCss = buildHostWallpaperCss(
+      { opacity: 100, blur: 6, dim: 0, hostBlendPct: 25 },
+      'data:image/png;base64,HOLE_CUTOUT',
+      { liteMode },
+    );
+    assert.match(
+      wpCss,
+      /html\[data-agy-browser-hole="1"\]\s*\{[\s\S]*?background-color:\s*transparent\s*!important;/,
+      `liteMode=${liteMode}: root html background must become transparent when browser hole is active`,
+    );
+    assert.match(
+      wpCss,
+      /html\[data-agy-browser-hole="1"\]::before,\s*html\[data-agy-browser-hole="1"\]::after\s*\{[\s\S]*?content:\s*none\s*!important;/,
+      `liteMode=${liteMode}: root html pseudo-elements must yield to clipped backdrop when browser hole is active`,
+    );
+    assert.match(
+      wpCss,
+      /#agy-monitor-wp-backdrop\s*\{[\s\S]*?position:\s*fixed\s*!important;[\s\S]*?z-index:\s*-2147483647\s*!important;[\s\S]*?pointer-events:\s*none\s*!important;/,
+      `liteMode=${liteMode}: clipped wallpaper backdrop must stay behind body content and non-interactive`,
+    );
+    assert.match(
+      wpCss,
+      /\[data-browser-hole\]:not\(\[data-browser-hole="false"\]\):not\(\[data-browser-hole=""\]\)\s*\{[\s\S]*?background-color:\s*transparent\s*!important;[\s\S]*?backdrop-filter:\s*none\s*!important;/,
+      `liteMode=${liteMode}: active browser hole element must remain transparent`,
+    );
+    assert.match(
+      wpCss,
+      /\.bg-card:not\(\[data-browser-hole\]\):not\(:has\(\[data-browser-hole\]:not\(\[data-browser-hole="false"\]\):not\(\[data-browser-hole=""\]\)\)\)/,
+      `liteMode=${liteMode}: .bg-card must not paint opaque glass over an active browser hole ancestor`,
+    );
+  }
+
+  // Runtime VM verification for clip-path cutout, rounded corners, nested dedup, ancestor strip, live toggle & cleanup
+  const scriptSrc = buildNativeWallpaperEngineScript();
+  const makeNode = (tagName, opts = {}) => {
+    const attrs = new Map(Object.entries(opts.attrs || {}));
+    const children = [];
+    const node = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      id: opts.id || '',
+      style: {},
+      parentElement: null,
+      parentNode: null,
+      children,
+      _rect: opts.rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      _computed: opts.computed || { display: 'block', visibility: 'visible', opacity: '1' },
+      hasAttribute(k) { return attrs.has(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getBoundingClientRect() { return this._rect; },
+      appendChild(child) {
+        child.parentElement = this;
+        child.parentNode = this;
+        children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        child.parentElement = null;
+        child.parentNode = null;
+        return child;
+      },
+      matches(sel) {
+        if (sel.includes('data-browser-hole')) {
+          const val = attrs.get('data-browser-hole');
+          return val !== undefined && val !== 'false' && val !== '';
+        }
+        return false;
+      },
+      querySelector(sel) {
+        if (sel.includes('data-browser-hole')) {
+          for (const ch of children) {
+            if (ch.matches(sel) || ch.querySelector(sel)) return ch;
+          }
+        }
+        return null;
+      },
+      closest() { return null; },
+    };
+    return node;
+  };
+
+  const rootEl = makeNode('html');
+  const headEl = makeNode('head');
+  const bodyEl = makeNode('body');
+  rootEl.appendChild(headEl);
+  rootEl.appendChild(bodyEl);
+
+  const staleRightPane = makeNode('section', { attrs: { 'data-agy-mon-layer': 'sidebar' } });
+  const staleStickyWrap = makeNode('div', { attrs: { 'data-agy-mon-layer': 'sticky-main' } });
+  const holeEl = makeNode('div', {
+    attrs: { 'data-browser-hole': 'tab-1' },
+    rect: { left: 640, top: 76, right: 1280, bottom: 800, width: 640, height: 724 },
+  });
+  const nestedHoleEl = makeNode('div', {
+    attrs: { 'data-browser-hole': 'tab-1-inner' },
+    rect: { left: 650, top: 80, right: 1270, bottom: 790, width: 620, height: 710 },
+  });
+  const inactiveHoleEl = makeNode('div', {
+    attrs: { 'data-browser-hole': 'false' },
+    rect: { left: 0, top: 0, right: 500, bottom: 500, width: 500, height: 500 },
+  });
+  staleRightPane.appendChild(staleStickyWrap);
+  staleStickyWrap.appendChild(holeEl);
+  holeEl.appendChild(nestedHoleEl);
+  bodyEl.appendChild(staleRightPane);
+  bodyEl.appendChild(inactiveHoleEl);
+
+  const allNodes = () => {
+    const list = [];
+    const walk = (n) => {
+      list.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(rootEl);
+    return list;
+  };
+
+  let mutCallback = null;
+  let observedOpts = null;
+  let resizeObserved = new Set();
+  let resizeDisconnected = 0;
+
+  class FakeMutationObserver {
+    constructor(cb) { mutCallback = cb; }
+    observe(_target, opts) { observedOpts = opts; }
+    disconnect() {}
+  }
+  class FakeResizeObserver {
+    constructor(cb) { this._cb = cb; }
+    observe(el) { resizeObserved.add(el); }
+    disconnect() { resizeObserved.clear(); resizeDisconnected += 1; }
+  }
+
+  const fakeDoc = {
+    hidden: false,
+    head: headEl,
+    body: bodyEl,
+    documentElement: rootEl,
+    getElementById(id) {
+      return allNodes().find((n) => n.id === id) || null;
+    },
+    createElement(tag) {
+      return makeNode(tag);
+    },
+    elementsFromPoint() { return []; },
+    querySelector(sel) {
+      if (sel === '[role="navigation"]') return null;
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-browser-hole')) {
+        return allNodes().filter((n) => {
+          const val = n.getAttribute('data-browser-hole');
+          return val !== null && val !== 'false' && val !== '';
+        });
+      }
+      if (sel === '[data-agy-mon-layer]') {
+        return allNodes().filter((n) => n.hasAttribute('data-agy-mon-layer'));
+      }
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    document: fakeDoc,
+    MutationObserver: FakeMutationObserver,
+    ResizeObserver: FakeResizeObserver,
+    Set,
+    Math,
+    Date,
+    getComputedStyle(node) { return node._computed || { display: 'block', visibility: 'visible', opacity: '1' }; },
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  fakeWin.window = fakeWin;
+
+  vm.createContext(fakeWin);
+  vm.runInContext(scriptSrc, fakeWin);
+  fakeWin.__agyMonitorWallpaper.apply('html { background: #14161d; }');
+
+  assert.equal(rootEl.getAttribute('data-agy-browser-hole'), '1', 'active browser hole must set html[data-agy-browser-hole="1"]');
+  const backdrop = fakeDoc.getElementById('agy-monitor-wp-backdrop');
+  assert.ok(backdrop, 'active browser hole must mount #agy-monitor-wp-backdrop');
+  assert.equal(backdrop.parentElement, bodyEl, 'backdrop must live inside body to inherit body/html theme variables');
+  assert.equal(
+    backdrop.style.clipPath,
+    'path(evenodd, "M 0 0 H 1280 V 800 H 0 Z M 640 76 H 1280 V 800 H 640 Z")',
+    'nested duplicate hole must be deduplicated and outer hole cut cleanly via evenodd path',
+  );
+  assert.equal(
+    staleRightPane.getAttribute('data-agy-mon-layer'),
+    'transparent',
+    'stale sidebar layer on browser-hole ancestor must downgrade to transparent',
+  );
+  assert.equal(
+    staleStickyWrap.getAttribute('data-agy-mon-layer'),
+    null,
+    'stale sticky-main layer on browser-hole ancestor must be stripped',
+  );
+  assert.ok(resizeObserved.has(holeEl), 'ResizeObserver must track active browser hole');
+  assert.ok(
+    Array.isArray(observedOpts?.attributeFilter) && observedOpts.attributeFilter.includes('data-browser-hole'),
+    'MutationObserver must watch data-browser-hole attribute transitions immediately',
+  );
+
+  // Rounded corners emit valid SVG arc subpath
+  holeEl._computed = {
+    display: 'block',
+    visibility: 'visible',
+    opacity: '1',
+    borderTopLeftRadius: '12px',
+    borderTopRightRadius: '12px',
+    borderBottomRightRadius: '12px',
+    borderBottomLeftRadius: '12px',
+  };
+  fakeWin.__agyMonLayerEngine.syncHoles();
+  assert.match(backdrop.style.clipPath, /A 12 12 0 0 1/, 'rounded browser hole must emit rounded arc clip-path');
+
+  // Toggling data-browser-hole to "false" tears down cutout immediately via MutationObserver
+  holeEl.setAttribute('data-browser-hole', 'false');
+  nestedHoleEl.setAttribute('data-browser-hole', '');
+  mutCallback([{ type: 'attributes', attributeName: 'data-browser-hole', target: holeEl }]);
+  assert.equal(rootEl.getAttribute('data-agy-browser-hole'), null, 'closing browser hole must clear html[data-agy-browser-hole]');
+  assert.equal(fakeDoc.getElementById('agy-monitor-wp-backdrop'), null, 'closing browser hole must remove #agy-monitor-wp-backdrop');
+  assert.ok(resizeDisconnected > 0, 'closing browser hole must disconnect ResizeObserver');
+
+  // Re-activating then removing wallpaper cleans up backdrop cleanly
+  holeEl.setAttribute('data-browser-hole', 'tab-2');
+  fakeWin.__agyMonLayerEngine.syncHoles();
+  assert.equal(rootEl.getAttribute('data-agy-browser-hole'), '1');
+  fakeWin.__agyMonitorWallpaper.remove();
+  assert.equal(rootEl.getAttribute('data-agy-browser-hole'), null, 'wallpaper.remove() must clear data-agy-browser-hole');
+  assert.equal(fakeDoc.getElementById('agy-monitor-wp-backdrop'), null, 'wallpaper.remove() must remove #agy-monitor-wp-backdrop');
 });

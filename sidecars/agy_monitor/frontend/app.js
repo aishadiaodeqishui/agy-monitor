@@ -23,6 +23,7 @@ import { createOtherHub } from "./components/other_hub.js";
 import { createThemeStudio } from "./components/theme_studio.js";
 import { createChangelogModal } from "./components/changelog_modal.js";
 import { createMemoryModal } from "./components/memory_modal.js";
+import { createSessionTransferModal } from "./components/session_transfer_modal.js";
 
 const POLL_ACTIVE_MS = 1200;
 const POLL_IDLE_MS = 2500;
@@ -1116,6 +1117,22 @@ export function mountMonitorApp() {
   components.memoryModal = createMemoryModal({
     apiFetch,
     t: translator,
+    onToast: showToast,
+  });
+
+  components.sessionTransferModal = createSessionTransferModal({
+    apiFetch,
+    t: translator,
+    getCurrentConvId: () =>
+      state.displayConvId ||
+      state.lockedConvId ||
+      state.snapshot?.activeConvId ||
+      (typeof window !== "undefined" ? String(window.sidecar?.conversationId || "") : ""),
+    onSelectConversation: handleConversationSelected,
+    onImported: () => {
+      refreshSnapshot({ force: true });
+      components.masteryHub?.refresh?.({ force: true });
+    },
     onToast: showToast,
   });
 

@@ -58,6 +58,14 @@ import {
 } from './backend/family_quota_tracker.mjs';
 import { readSessionHandoffStatus, searchLocalSessions } from './backend/session_handoff.mjs';
 import {
+  exportConversationsBundle,
+  importSessionBundle,
+  inspectSessionBundle,
+  listExportableConversations,
+  resolveExportFileById,
+  saveImportUploadChunk,
+} from './backend/session_transfer.mjs';
+import {
   inspectProxyRuntimeStatus,
   normalizeProxyBypass,
   normalizeProxyConfig,
@@ -257,6 +265,13 @@ const STATIC_ASSETS = new Map([
   [
     '/components/memory_modal.js',
     { relPath: 'components/memory_modal.js', contentType: 'application/javascript; charset=utf-8' },
+  ],
+  [
+    '/components/session_transfer_modal.js',
+    {
+      relPath: 'components/session_transfer_modal.js',
+      contentType: 'application/javascript; charset=utf-8',
+    },
   ],
 ]);
 
@@ -3433,6 +3448,132 @@ export function createMonitorHandlers({
       favoriteTitles,
     });
     return { ok: true, favoriteIds: res.favoriteIds };
+  });
+
+  register('GET', '/api/sessions/transfer/catalog', async (data = {}) => {
+    try {
+      const limit = Math.max(1, Math.min(2000, Math.trunc(Number(data.limit) || 500)));
+      return await listExportableConversations(resolvedPaths, { limit });
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err, { fallback: '读取可导出会话列表失败' });
+    }
+  });
+
+  register('POST', '/api/sessions/transfer/export', async (data = {}) => {
+    try {
+      const conversationIds = Array.isArray(data.conversationIds) ? data.conversationIds : [];
+      const brainMode = typeof data.brainMode === 'string' ? data.brainMode.trim() : 'standard';
+      const includeSubagents = data.includeSubagents !== false;
+      const result = await exportConversationsBundle(resolvedPaths, {
+        conversationIds,
+        brainMode,
+        includeSubagents,
+      });
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '导出会话失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('GET', '/api/sessions/transfer/download', async (data = {}) => {
+    try {
+      const exportId = typeof data.id === 'string' ? data.id.trim() : '';
+      const resolved = await resolveExportFileById(resolvedPaths, exportId);
+      if (!resolved) {
+        return errorResponse(ResponseCtor, 404, '导出文件不存在或已过期，请重新导出');
+      }
+      const buf = await fs.readFile(resolved.filePath);
+      const safeAsciiName = resolved.filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+      const utf8EncodedName = encodeURIComponent(resolved.filename);
+      return makeResponse(ResponseCtor, buf, {
+        status: 200,
+        contentType: 'application/zip',
+        headers: {
+          'Content-Disposition': `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${utf8EncodedName}`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/sessions/transfer/open-export', async (data = {}) => {
+    try {
+      const exportId = typeof data.exportId === 'string' ? data.exportId.trim() : '';
+      const resolved = await resolveExportFileById(resolvedPaths, exportId);
+      if (!resolved) {
+        return errorResponse(ResponseCtor, 404, '导出文件不存在或已过期');
+      }
+      const openRes = await openLocalPathTarget(resolved.filePath, { mode: 'folder' });
+      if (!openRes.ok) {
+        return errorResponse(ResponseCtor, openRes.status || 400, openRes.error || '打开导出目录失败');
+      }
+      return { ok: true, filePath: resolved.filePath };
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/sessions/transfer/upload-chunk', async (data = {}) => {
+    try {
+      const result = await saveImportUploadChunk(resolvedPaths, {
+        uploadId: data.uploadId,
+        chunkIndex: data.chunkIndex,
+        totalChunks: data.totalChunks,
+        base64: data.base64,
+        filename: data.filename,
+      });
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '上传归档分片失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/sessions/transfer/inspect', async (data = {}) => {
+    try {
+      return await inspectSessionBundle(resolvedPaths, {
+        uploadId: data.uploadId,
+        filePath: data.filePath,
+      });
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
+  register('POST', '/api/sessions/transfer/import', async (data = {}) => {
+    try {
+      const result = await importSessionBundle(resolvedPaths, {
+        uploadId: data.uploadId,
+        filePath: data.filePath,
+        selectedIds: Array.isArray(data.selectedIds) ? data.selectedIds : null,
+        conflictPolicy: typeof data.conflictPolicy === 'string' ? data.conflictPolicy.trim() : 'clone',
+        targetProjectMode: typeof data.targetProjectMode === 'string' ? data.targetProjectMode.trim() : 'auto',
+        targetProjectId: typeof data.targetProjectId === 'string' ? data.targetProjectId.trim() : '',
+        customFolderPath: typeof data.customFolderPath === 'string' ? data.customFolderPath.trim() : '',
+      });
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, result.status || 400, result.error || '导入会话失败');
+      }
+      if (typeof triggerRescan === 'function') {
+        try {
+          triggerRescan();
+        } catch {
+          // Non-fatal rescan hint
+        }
+      }
+      void hud.refreshFromDb();
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
   });
 
   register('POST', '/api/preferences/window-cap', async (data = {}) => {

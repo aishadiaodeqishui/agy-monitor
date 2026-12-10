@@ -3015,3 +3015,210 @@ test('contextPie: header style toggle switches between new ring and classic pie 
     globalThis.cancelAnimationFrame = prevCancelRaf;
   }
 });
+
+test('frontend DOM: session transfer modal renders catalog, exports archive, inspects path, and imports with jump callback', async () => {
+  const { createSessionTransferModal } = await import(
+    '../sidecars/agy_monitor/frontend/components/session_transfer_modal.js'
+  );
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+  const { document } = createMiniDom(html);
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevUrl = globalThis.URL;
+
+  const calls = [];
+  const selectedJumps = [];
+  let importDoneCount = 0;
+
+  const apiFetch = async (url, options = {}) => {
+    const u = String(url);
+    const body = options.body ? JSON.parse(String(options.body)) : null;
+    calls.push({ url: u, method: options.method || 'GET', body });
+    if (u === '/api/sessions/transfer/catalog') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            conversations: [
+              {
+                id: 'conv-export-1',
+                title: '迁移演示会话 <script>alert(1)</script>',
+                stepCount: 42,
+                modifiedMs: Date.now(),
+                projectId: 'proj-1',
+                projectName: 'agy-plugin',
+                workspace: 'agy-plugin',
+                childCount: 2,
+                hasDb: true,
+                hasBrain: true,
+                dbBytes: 204800,
+              },
+            ],
+            localProjects: [
+              { id: 'proj-1', name: 'agy-plugin', workspaceLabel: 'agy-plugin', folderUris: [] },
+              { id: 'outside-of-project', name: 'Outside of Project', workspaceLabel: '', folderUris: [] },
+            ],
+          };
+        },
+      };
+    }
+    if (u === '/api/sessions/transfer/export') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            exportId: 'exp_test_1234',
+            filename: 'agy-session-demo.agysess.zip',
+            filePath: 'D:\\exports\\agy-session-demo.agysess.zip',
+            sizeBytes: 65536,
+            stats: { topLevelCount: 1, subagentCount: 2, totalConversations: 3 },
+          };
+        },
+      };
+    }
+    if (u.startsWith('/api/sessions/transfer/download')) {
+      return {
+        ok: true,
+        status: 200,
+        async blob() {
+          return new Blob([new Uint8Array([80, 75, 5, 6])], { type: 'application/zip' });
+        },
+      };
+    }
+    if (u === '/api/sessions/transfer/inspect') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            source: 'local_path',
+            filePath: body.filePath,
+            archiveSizeBytes: 65536,
+            exportedAt: '2026-12-10T12:00:00.000Z',
+            sourcePlatform: 'darwin',
+            conversations: [
+              {
+                id: 'conv-in-1',
+                title: '来自 macOS 的会话',
+                stepCount: 18,
+                dbBytes: 120000,
+                sourceProjectId: 'proj-mac',
+                sourceProjectName: 'agy-plugin',
+                childCount: 0,
+                existsLocally: true,
+                autoMatchedProjectId: 'proj-1',
+              },
+            ],
+            localProjects: [
+              { id: 'proj-1', name: 'agy-plugin', workspaceLabel: 'agy-plugin' },
+              { id: 'outside-of-project', name: 'Outside of Project', workspaceLabel: '' },
+            ],
+          };
+        },
+      };
+    }
+    if (u === '/api/sessions/transfer/import') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            imported: [
+              {
+                originalId: 'conv-in-1',
+                id: 'conv-cloned-99',
+                cloned: true,
+                overwritten: false,
+                title: '来自 macOS 的会话',
+                projectId: 'proj-1',
+                projectName: 'agy-plugin',
+              },
+            ],
+            importedSubagentCount: 0,
+            skipped: [],
+            restartRecommended: true,
+          };
+        },
+      };
+    }
+    return { ok: true, status: 200, async json() { return { ok: true }; } };
+  };
+
+  try {
+    globalThis.document = document;
+    globalThis.window = { sidecar: { fetch: apiFetch, conversationId: 'conv-export-1' } };
+    globalThis.URL = {
+      ...prevUrl,
+      createObjectURL: () => 'blob:mock-zip',
+      revokeObjectURL: () => {},
+    };
+
+    const modal = createSessionTransferModal({
+      apiFetch,
+      getCurrentConvId: () => 'conv-export-1',
+      onSelectConversation: (s) => selectedJumps.push(s),
+      onImported: () => { importDoneCount += 1; },
+      onToast: () => {},
+    });
+
+    const triggerBtn = document.getElementById('sessionTransferBtn');
+    const hubTriggerBtn = document.getElementById('sessionsHubTransferBtn');
+    const modalEl = document.getElementById('sessionTransferModal');
+    assert.ok(triggerBtn && hubTriggerBtn && modalEl, 'transfer buttons and modal must exist in index.html');
+    assert.equal(modalEl.hidden, true);
+
+    triggerBtn.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(modalEl.hidden, false);
+
+    // Current conv should be pre-selected and rendered safely without XSS script elements
+    const exportList = document.getElementById('stExportList');
+    assert.equal(exportList.querySelectorAll('.st-conv-row').length, 1);
+    assert.equal(exportList.querySelectorAll('script').length, 0);
+
+    // Click export button
+    const exportSubmitBtn = document.getElementById('stExportSubmitBtn');
+    assert.equal(exportSubmitBtn.disabled, false);
+    exportSubmitBtn.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(calls.some((c) => c.url === '/api/sessions/transfer/export' && c.body?.brainMode === 'standard'));
+    assert.equal(document.getElementById('stExportResultBox').hidden, false);
+
+    // Switch to Import tab, inspect local path, then import
+    const importTabBtn = modalEl.querySelector('[data-st-tab="import"]');
+    importTabBtn.dispatchEvent({ type: 'click' });
+    assert.equal(document.getElementById('stImportPane').hidden, false);
+
+    const pathInput = document.getElementById('stLocalPathInput');
+    pathInput.value = 'D:\\incoming\\mac.agysess.zip';
+    document.getElementById('stInspectPathBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(document.getElementById('stImportPreviewWrap').hidden, false);
+    assert.equal(document.getElementById('stImportList').querySelectorAll('.st-conv-row').length, 1);
+
+    document.getElementById('stImportSubmitBtn').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(importDoneCount, 1);
+    assert.equal(document.getElementById('stImportResultBox').hidden, false);
+
+    // Click "打开会话" jump button
+    const jumpBtn = document.getElementById('stImportResultList').querySelector('button');
+    assert.ok(jumpBtn);
+    jumpBtn.dispatchEvent({ type: 'click' });
+    assert.equal(selectedJumps.length, 1);
+    assert.equal(selectedJumps[0].id, 'conv-cloned-99');
+    assert.equal(modalEl.hidden, true);
+
+    modal.destroy();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.URL = prevUrl;
+  }
+});

@@ -13,6 +13,16 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.0",
+    date: "2026-12-10",
+    title: "跨设备会话导出与导入（.agysess.zip）& 修复壁纸模式下子 Agent 内置浏览器不可见",
+    items: [
+      "【跨设备会话导出与导入（顶部工具栏 +「通用」页快捷入口）】新增零依赖 `.agysess.zip` 会话归档迁移引擎（Windows / macOS / Linux 跨端互通），支持多选会话、三档打包模式（标准推荐 / 完全体 / 极速轻量）及关联子 Agent 打包；导出活跃会话时在临时副本执行 SQLite `WAL checkpoint` 与完整性校验，自动归位运行状态并剥离设备私有权限表，支持直接下载与打开导出目录。",
+      "【导入预检、跨机项目映射与防冲突策略】支持拖入/选择文件分片上传或粘贴本地路径直读解析；导入前可预览会话与冲突标记，支持智能匹配本机项目（无匹配自动归入 `Outside of Project`）、指定目标项目或保留原项目名新建分组，以及「生成副本新 ID / 跳过 / 覆盖自动备份」策略，无损重写 Protobuf 元数据、全文检索索引与 `agyhub_summaries_proto.pb` 并在完成后提供一键跳转入口。",
+      "【修复壁纸模式下子 Agent 操作内置浏览器不可见（原生壁纸引擎 v2.6.4）】适配 Antigravity 2.0 三层 `WebContentsView` 堆叠机制，实时追踪 `[data-browser-hole]` 视口几何变化并通过 `clip-path: path(evenodd, ...)` 精准挖空壁纸层（支持圆角、零模糊外溢与指针穿透），同时保护浏览器祖先容器免被玻璃/侧栏/吸顶层遮挡。",
+    ],
+  },
+  {
     version: "1.5.9",
     date: "2026-12-09",
     title: "全局 Rules 自定义预设管理弹窗、下拉快捷重命名/删除与同名覆盖导入",

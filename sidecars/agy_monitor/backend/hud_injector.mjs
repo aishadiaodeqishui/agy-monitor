@@ -49,7 +49,7 @@ function loadRawFs() {
 
 const { fs, fsp } = loadRawFs();
 
-export const NATIVE_HUD_VERSION = '2.6.3';
+export const NATIVE_HUD_VERSION = '2.6.4';
 export const NATIVE_HUD_HEARTBEAT_TTL_MS = 14_000;
 export const HOST_WALLPAPER_STYLE_ID = 'agy-monitor-cdp-theme';
 export const HOST_COMPOSER_STYLE_ID = 'agy-monitor-composer-style';
@@ -1409,6 +1409,8 @@ body[data-agy-theme="light"] {
   const cardSurfaceBg = liteMode ? 'var(--agy-lite-card-bg)' : 'var(--agy-host-card-bg)';
   const bubbleSurfaceBg = liteMode ? 'var(--agy-lite-bubble-bg)' : 'var(--agy-host-bubble-bg)';
   const popupSurfaceBg = liteMode ? 'var(--agy-lite-popup-bg)' : 'var(--agy-host-popup-bg)';
+  const activeHoleSel = '[data-browser-hole]:not([data-browser-hole="false"]):not([data-browser-hole=""])';
+  const noBrowserHoleGuard = `:not([data-browser-hole]):not(:has(${activeHoleSel}))`;
 
   const composerSurfaceBlock = liteMode
     ? `.surface-composer-card,
@@ -1430,9 +1432,9 @@ body[data-agy-theme="light"] {
 }
 
 /* Crisp High-Contrast Cards (Lite Mode — zero backdrop-filter blur) */
-.bg-card,
-.surface-opaque,
-.surface-glass {
+.bg-card${noBrowserHoleGuard},
+.surface-opaque${noBrowserHoleGuard},
+.surface-glass${noBrowserHoleGuard} {
   background-color: ${cardSurfaceBg} !important;
   background-image: none !important;
   backdrop-filter: none !important;
@@ -1458,9 +1460,9 @@ body[data-agy-theme="light"] {
 }
 
 /* Frosted-Glass Cards: Approval/Permission Cards, Settings Cards & Inline Panels */
-.bg-card,
-.surface-opaque,
-.surface-glass {
+.bg-card${noBrowserHoleGuard},
+.surface-opaque${noBrowserHoleGuard},
+.surface-glass${noBrowserHoleGuard} {
   background-color: ${cardSurfaceBg} !important;
   background-image: none !important;
   backdrop-filter: blur(18px) saturate(140%) !important;
@@ -1679,6 +1681,65 @@ html::after {
   background: var(--agy-host-veil-bg) !important;
 }
 
+/* Three-layer WebContentsView browser cutout: when Antigravity opens a native browser tab
+   behind hubWcv and exposes [data-browser-hole], keep root <html> transparent so the live
+   browser WebContentsView shows through while #agy-monitor-wp-backdrop paints the exact
+   canvas + wallpaper + veil clipped strictly OUTSIDE the active hole rect(s). */
+html[data-agy-browser-hole="1"] {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html[data-agy-browser-hole="1"]::before,
+html[data-agy-browser-hole="1"]::after {
+  content: none !important;
+  display: none !important;
+}
+
+#agy-monitor-wp-backdrop {
+  display: block !important;
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: -2147483647 !important;
+  pointer-events: none !important;
+  isolation: isolate !important;
+  overflow: hidden !important;
+  background-color: var(--agy-host-canvas-bg) !important;
+}
+
+#agy-monitor-wp-backdrop::before {
+  content: "" !important;
+  position: absolute !important;
+  inset: 0 !important;
+  z-index: 0 !important;
+  pointer-events: none !important;
+  background-image: var(--agy-wp-url) !important;
+  background-position: center center !important;
+  background-repeat: no-repeat !important;
+  background-size: ${fit} !important;
+  opacity: ${wpOpacity} !important;
+  filter: ${blur > 0 ? `blur(${blur}px)` : 'none'} !important;
+  transform: ${blur > 0 ? 'scale(1.04)' : 'none'} !important;
+  ${liteMode ? '' : 'will-change: opacity, filter !important;'}
+}
+
+#agy-monitor-wp-backdrop::after {
+  content: "" !important;
+  position: absolute !important;
+  inset: 0 !important;
+  z-index: 1 !important;
+  pointer-events: none !important;
+  background: var(--agy-host-veil-bg) !important;
+}
+
+${activeHoleSel} {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 body {
   position: relative !important;
   z-index: 1 !important;
@@ -1717,8 +1778,8 @@ body > div:first-of-type {
   background-image: none !important;
 }
 
-.monaco-workbench .part.sidebar,
-.monaco-workbench .part.auxiliarybar {
+.monaco-workbench .part.sidebar${noBrowserHoleGuard},
+.monaco-workbench .part.auxiliarybar${noBrowserHoleGuard} {
   background-color: var(--agy-host-sidebar-bg) !important;
 }
 
@@ -1877,14 +1938,14 @@ export function buildNativeWallpaperEngineScript() {
   'use strict';
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   var VERSION = ${JSON.stringify(NATIVE_HUD_VERSION)};
-  var ENGINE_TAG = VERSION + '-le11';
+  var ENGINE_TAG = VERSION + '-le12';
   var STYLE_ID = ${JSON.stringify(HOST_WALLPAPER_STYLE_ID)};
   if (window.__agyMonitorWallpaper && window.__agyMonitorWallpaper.engineTag === ENGINE_TAG) {
     return;
   }
 
   function ensureLayerEngine() {
-    if (window.__agyMonLayerEngine && window.__agyMonLayerEngine.version !== 11) {
+    if (window.__agyMonLayerEngine && window.__agyMonLayerEngine.version !== 12) {
       try { window.__agyMonLayerEngine.stop(); } catch (e) {}
     }
     if (!window.__agyMonLayerEngine) {
@@ -1934,10 +1995,295 @@ export function buildNativeWallpaperEngineScript() {
         HTML: 1, BODY: 1, SCRIPT: 1, STYLE: 1, LINK: 1, META: 1,
         SVG: 1, IMG: 1, CANVAS: 1, VIDEO: 1, AUDIO: 1,
         IFRAME: 1, WEBVIEW: 1, PRE: 1, CODE: 1, TABLE: 1,
-        BUTTON: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, A: 1
+        BUTTON: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, A: 1,
+        'AGY-WP-BACKDROP': 1
       };
-      var PROTECT_SEL = '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[role="tooltip"],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-base-ui-portal],[data-agy-composer-popup="1"],[data-testid="model-selector-panel"],[data-testid="permissions-selector-panel"],[data-slot="popover-content"],[data-slot="dropdown-menu-content"],[data-slot="dropdown-menu-sub-content"],[data-sonner-toast],.monaco-hover,.suggest-widget,.quick-input-widget,.context-view,.surface-composer,.surface-composer-card,.agy-user-bubble,pre,code,#agy-monitor-native-hud,#agy-monitor-native-hud-portal,#agy-monitor-cdp-hud,[data-testid*="browser-view"],[data-testid*="browser-pane"],[data-testid*="browser-overlay"],[data-testid*="webview"]';
+      var WP_BACKDROP_ID = 'agy-monitor-wp-backdrop';
+      var ACTIVE_HOLE_SEL = '[data-browser-hole]:not([data-browser-hole="false"]):not([data-browser-hole=""])';
+      var PROTECT_SEL = '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[role="tooltip"],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-base-ui-portal],[data-agy-composer-popup="1"],[data-testid="model-selector-panel"],[data-testid="permissions-selector-panel"],[data-slot="popover-content"],[data-slot="dropdown-menu-content"],[data-slot="dropdown-menu-sub-content"],[data-sonner-toast],.monaco-hover,.suggest-widget,.quick-input-widget,.context-view,.surface-composer,.surface-composer-card,.agy-user-bubble,pre,code,#agy-monitor-native-hud,#agy-monitor-native-hud-portal,#agy-monitor-cdp-hud,#agy-monitor-wp-backdrop,[data-browser-hole],[data-testid*="browser-view"],[data-testid*="browser-pane"],[data-testid*="browser-overlay"],[data-testid*="webview"]';
       var LANDMARK_SEL = 'header,nav,aside,main,footer,[role="main"],[role="navigation"],[role="complementary"],[role="banner"],[role="contentinfo"],.part,.pane-body,.editor-group-container,.tabs-and-actions-container,.breadcrumbs-control,.pointer-events-none,.sticky,[style*="sticky"]';
+
+      function nodeContainsActiveBrowserHole(node) {
+        if (!node || node.nodeType !== 1) return false;
+        try {
+          if (node.matches && node.matches(ACTIVE_HOLE_SEL)) return true;
+          if (node.querySelector && node.querySelector(ACTIVE_HOLE_SEL)) return true;
+        } catch (e) {}
+        return false;
+      }
+
+      var lastHoleSig = '';
+      var holeActive = false;
+      var holeRafId = 0;
+      var holeSettleUntil = 0;
+      var holeResizeObserver = null;
+      var observedHoleNodes = new Set();
+
+      function round2(n) {
+        return Math.round(n * 100) / 100;
+      }
+
+      function buildHoleSubpath(l, t, r, b, rTL, rTR, rBR, rBL) {
+        if (rTL < 0.5 && rTR < 0.5 && rBR < 0.5 && rBL < 0.5) {
+          return 'M ' + l + ' ' + t + ' H ' + r + ' V ' + b + ' H ' + l + ' Z';
+        }
+        var p = 'M ' + round2(l + rTL) + ' ' + t + ' H ' + round2(r - rTR);
+        if (rTR >= 0.5) p += ' A ' + rTR + ' ' + rTR + ' 0 0 1 ' + r + ' ' + round2(t + rTR);
+        p += ' V ' + round2(b - rBR);
+        if (rBR >= 0.5) p += ' A ' + rBR + ' ' + rBR + ' 0 0 1 ' + round2(r - rBR) + ' ' + b;
+        p += ' H ' + round2(l + rBL);
+        if (rBL >= 0.5) p += ' A ' + rBL + ' ' + rBL + ' 0 0 1 ' + l + ' ' + round2(b - rBL);
+        p += ' V ' + round2(t + rTL);
+        if (rTL >= 0.5) p += ' A ' + rTL + ' ' + rTL + ' 0 0 1 ' + round2(l + rTL) + ' ' + t;
+        return p + ' Z';
+      }
+
+      function clearHoleResizeTargets() {
+        if (holeResizeObserver) {
+          try { holeResizeObserver.disconnect(); } catch (e) {}
+        }
+        observedHoleNodes.clear();
+      }
+
+      function removeBrowserHoleBackdropDom() {
+        var root = document.documentElement;
+        if (root && typeof root.removeAttribute === 'function') {
+          try { root.removeAttribute('data-agy-browser-hole'); } catch (e) {}
+        }
+        var existing = document.getElementById ? document.getElementById(WP_BACKDROP_ID) : null;
+        if (existing && existing.parentNode && typeof existing.parentNode.removeChild === 'function') {
+          try { existing.parentNode.removeChild(existing); } catch (e) {}
+        }
+      }
+
+      function clearBrowserHoleBackdrop() {
+        if (holeRafId && typeof cancelAnimationFrame === 'function') {
+          try { cancelAnimationFrame(holeRafId); } catch (e) {}
+        }
+        holeRafId = 0;
+        holeSettleUntil = 0;
+        clearHoleResizeTargets();
+        lastHoleSig = '';
+        holeActive = false;
+        removeBrowserHoleBackdropDom();
+      }
+
+      function stripConflictingHoleAncestorLayers(holeEl) {
+        var cur = holeEl;
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+          if (cur.getAttribute) {
+            var layer = cur.getAttribute('data-agy-mon-layer');
+            if (layer === 'sidebar' || layer === 'surface-soft') {
+              cur.setAttribute('data-agy-mon-layer', 'transparent');
+            } else if (layer === 'sticky-main' || layer === 'sticky-sidebar' || layer === 'fullscreen-cover') {
+              cur.removeAttribute('data-agy-mon-layer');
+              if (cur.removeAttribute) cur.removeAttribute('data-agy-mon-pos');
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }
+
+      function syncHoleResizeTargets(holeEls) {
+        if (typeof ResizeObserver !== 'function') return;
+        if (!holeEls || holeEls.length === 0) {
+          if (observedHoleNodes.size > 0) clearHoleResizeTargets();
+          return;
+        }
+        if (!holeResizeObserver) {
+          holeResizeObserver = new ResizeObserver(function () {
+            scheduleHoleSync(0);
+          });
+        }
+        var nextTargets = new Set();
+        for (var i = 0; i < holeEls.length; i++) {
+          if (holeEls[i]) nextTargets.add(holeEls[i]);
+        }
+        if (document.documentElement) nextTargets.add(document.documentElement);
+        try {
+          var navEl = document.querySelector && document.querySelector('[role="navigation"]');
+          if (navEl) nextTargets.add(navEl);
+        } catch (e) {}
+        var changed = nextTargets.size !== observedHoleNodes.size;
+        if (!changed) {
+          nextTargets.forEach(function (el) {
+            if (!observedHoleNodes.has(el)) changed = true;
+          });
+        }
+        if (!changed) return;
+        clearHoleResizeTargets();
+        nextTargets.forEach(function (el) {
+          try {
+            holeResizeObserver.observe(el);
+            observedHoleNodes.add(el);
+          } catch (e) {}
+        });
+      }
+
+      function syncBrowserHoles() {
+        var vw = window.innerWidth || 0;
+        var vh = window.innerHeight || 0;
+        if (vw < 100 || vh < 100) {
+          if (holeActive || lastHoleSig) clearBrowserHoleBackdrop();
+          return false;
+        }
+        var rawNodes = [];
+        try {
+          if (document.querySelectorAll) {
+            rawNodes = document.querySelectorAll(ACTIVE_HOLE_SEL);
+          }
+        } catch (e) {
+          rawNodes = [];
+        }
+        var candidates = [];
+        var activeEls = [];
+        for (var i = 0; i < rawNodes.length; i++) {
+          var node = rawNodes[i];
+          if (!node || typeof node.getBoundingClientRect !== 'function') continue;
+          var st = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.01)) {
+            continue;
+          }
+          var rect = node.getBoundingClientRect();
+          if (!rect || rect.width < 8 || rect.height < 8) continue;
+          var l = round2(Math.max(0, Math.min(vw, rect.left)));
+          var t = round2(Math.max(0, Math.min(vh, rect.top)));
+          var r = round2(Math.max(0, Math.min(vw, rect.right)));
+          var b = round2(Math.max(0, Math.min(vh, rect.bottom)));
+          var w = r - l;
+          var h = b - t;
+          if (w < 8 || h < 8) continue;
+          var maxRad = Math.min(w / 2, h / 2);
+          var rTL = st ? round2(Math.max(0, Math.min(maxRad, parseFloat(st.borderTopLeftRadius) || 0))) : 0;
+          var rTR = st ? round2(Math.max(0, Math.min(maxRad, parseFloat(st.borderTopRightRadius) || 0))) : 0;
+          var rBR = st ? round2(Math.max(0, Math.min(maxRad, parseFloat(st.borderBottomRightRadius) || 0))) : 0;
+          var rBL = st ? round2(Math.max(0, Math.min(maxRad, parseFloat(st.borderBottomLeftRadius) || 0))) : 0;
+          activeEls.push(node);
+          candidates.push({ l: l, t: t, r: r, b: b, rTL: rTL, rTR: rTR, rBR: rBR, rBL: rBL });
+          stripConflictingHoleAncestorLayers(node);
+        }
+
+        // Deduplicate identical or strictly-contained nested holes so evenodd never double-flips.
+        var holes = [];
+        for (var ci = 0; ci < candidates.length; ci++) {
+          var c = candidates[ci];
+          var contained = false;
+          for (var cj = 0; cj < candidates.length; cj++) {
+            if (ci === cj) continue;
+            var o = candidates[cj];
+            var sameBox =
+              Math.abs(c.l - o.l) <= 0.5 &&
+              Math.abs(c.t - o.t) <= 0.5 &&
+              Math.abs(c.r - o.r) <= 0.5 &&
+              Math.abs(c.b - o.b) <= 0.5;
+            if (sameBox) {
+              if (cj < ci) { contained = true; break; }
+            } else if (c.l >= o.l - 0.5 && c.t >= o.t - 0.5 && c.r <= o.r + 0.5 && c.b <= o.b + 0.5) {
+              contained = true;
+              break;
+            }
+          }
+          if (!contained) holes.push(c);
+        }
+
+        syncHoleResizeTargets(activeEls);
+
+        if (holes.length === 0) {
+          if (holeActive || lastHoleSig) {
+            lastHoleSig = '';
+            holeActive = false;
+            removeBrowserHoleBackdropDom();
+          }
+          return false;
+        }
+
+        var parts = [];
+        var coversFullViewport = false;
+        for (var hi = 0; hi < holes.length; hi++) {
+          var hItem = holes[hi];
+          if (
+            hItem.l <= 0.5 &&
+            hItem.t <= 0.5 &&
+            hItem.r >= vw - 0.5 &&
+            hItem.b >= vh - 0.5 &&
+            hItem.rTL < 0.5 &&
+            hItem.rTR < 0.5 &&
+            hItem.rBR < 0.5 &&
+            hItem.rBL < 0.5
+          ) {
+            coversFullViewport = true;
+          }
+          parts.push(
+            hItem.l + ',' + hItem.t + ',' + hItem.r + ',' + hItem.b + ',' +
+            hItem.rTL + ',' + hItem.rTR + ',' + hItem.rBR + ',' + hItem.rBL
+          );
+        }
+        var sig = vw + 'x' + vh + '|' + parts.join(';');
+        var backdrop = document.getElementById ? document.getElementById(WP_BACKDROP_ID) : null;
+        var root = document.documentElement;
+        if (sig === lastHoleSig && backdrop && root && root.getAttribute && root.getAttribute('data-agy-browser-hole') === '1') {
+          holeActive = true;
+          return true;
+        }
+        lastHoleSig = sig;
+        holeActive = true;
+
+        if (!backdrop && typeof document.createElement === 'function') {
+          backdrop = document.createElement('agy-wp-backdrop');
+          backdrop.id = WP_BACKDROP_ID;
+          if (typeof backdrop.setAttribute === 'function') {
+            backdrop.setAttribute('aria-hidden', 'true');
+          }
+          var hostParent = document.body && typeof document.body.appendChild === 'function'
+            ? document.body
+            : (root && typeof root.appendChild === 'function' ? root : null);
+          if (hostParent) hostParent.appendChild(backdrop);
+        }
+        if (backdrop && backdrop.style) {
+          if (coversFullViewport) {
+            backdrop.style.clipPath = 'inset(100%)';
+          } else {
+            var subpaths = ['M 0 0 H ' + round2(vw) + ' V ' + round2(vh) + ' H 0 Z'];
+            for (var si2 = 0; si2 < holes.length; si2++) {
+              var hd = holes[si2];
+              subpaths.push(buildHoleSubpath(hd.l, hd.t, hd.r, hd.b, hd.rTL, hd.rTR, hd.rBR, hd.rBL));
+            }
+            backdrop.style.clipPath = 'path(evenodd, "' + subpaths.join(' ') + '")';
+          }
+        }
+        if (root && typeof root.setAttribute === 'function') {
+          root.setAttribute('data-agy-browser-hole', '1');
+        }
+        return true;
+      }
+
+      function runHoleRafStep() {
+        holeRafId = 0;
+        if (document.hidden) {
+          holeSettleUntil = 0;
+          return;
+        }
+        syncBrowserHoles();
+        if (holeSettleUntil > Date.now() && typeof requestAnimationFrame === 'function') {
+          holeRafId = requestAnimationFrame(runHoleRafStep);
+        }
+      }
+
+      function scheduleHoleSync(settleMs) {
+        if (document.hidden) return;
+        var dur = Number(settleMs) || 0;
+        if (dur > 0) {
+          var targetEnd = Date.now() + dur;
+          if (targetEnd > holeSettleUntil) holeSettleUntil = targetEnd;
+        }
+        if (typeof requestAnimationFrame !== 'function') {
+          syncBrowserHoles();
+          return;
+        }
+        if (!holeRafId) {
+          holeRafId = requestAnimationFrame(runHoleRafStep);
+        }
+      }
 
       function isEmbeddedBrowserContainer(node, rect) {
         if (!node || !node.querySelector || !rect) return false;
@@ -1984,8 +2330,10 @@ export function buildNativeWallpaperEngineScript() {
         ) {
           return 0;
         }
+        var containsBrowserHole = nodeContainsActiveBrowserHole(node);
         // Protect sticky headers from being turned transparent & auto-apply viewport-aligned wallpaper mask
         if (st.position === 'sticky') {
+          if (containsBrowserHole) return 0;
           var inSidebarNav = Boolean(node.closest && node.closest('[role="navigation"]'));
           var maxStickyH = inSidebarNav ? 96 : 260;
           if (st.pointerEvents === 'none' || rect.width < 100 || rect.height < 18 || rect.height > maxStickyH) return 0;
@@ -2036,7 +2384,7 @@ export function buildNativeWallpaperEngineScript() {
 
         if (isLeftSidebar || isRightSidebar) {
           var hasSidebarAnc = node.parentElement && node.parentElement.closest('[data-agy-mon-layer="sidebar"]');
-          if (hasSidebarAnc) {
+          if (hasSidebarAnc || containsBrowserHole) {
             node.setAttribute('data-agy-mon-layer', 'transparent');
           } else {
             node.setAttribute('data-agy-mon-layer', 'sidebar');
@@ -2075,6 +2423,7 @@ export function buildNativeWallpaperEngineScript() {
         if (el.id === 'root' || el.id === 'app') return false;
         if (SKIP_TAGS[el.tagName]) return false;
         if (el.closest && el.closest(PROTECT_SEL)) return false;
+        if (nodeContainsActiveBrowserHole(el)) return false;
         try {
           if (el.querySelector && el.querySelector(CHAT_GUARD_SEL)) return false;
         } catch (e) {}
@@ -2226,6 +2575,7 @@ export function buildNativeWallpaperEngineScript() {
         var vw = window.innerWidth || 0;
         var vh = window.innerHeight || 0;
         if (vw < 300 || vh < 200) return 0;
+        syncBrowserHoles();
         var tagged = detectFullscreenOverlays(vw, vh);
         var xs = [
           12, Math.floor(vw * 0.14), Math.floor(vw * 0.34),
@@ -2279,6 +2629,7 @@ export function buildNativeWallpaperEngineScript() {
       var resizeTimer = null;
       var onResize = function () {
         if (document.hidden) return;
+        if (holeActive) scheduleHoleSync(0);
         if (resizeTimer) clearTimeout(resizeTimer);
         resizeTimer = setTimeout(function () {
           resizeTimer = null;
@@ -2286,6 +2637,17 @@ export function buildNativeWallpaperEngineScript() {
         }, 120);
       };
       window.addEventListener('resize', onResize, { passive: true });
+      var onHoleScroll = function () {
+        if (document.hidden || !holeActive) return;
+        scheduleHoleSync(0);
+      };
+      var onHoleTransition = function (ev) {
+        if (document.hidden || !holeActive) return;
+        scheduleHoleSync(ev && ev.type === 'transitionrun' ? 420 : 0);
+      };
+      window.addEventListener('scroll', onHoleScroll, { capture: true, passive: true });
+      window.addEventListener('transitionrun', onHoleTransition, { capture: true, passive: true });
+      window.addEventListener('transitionend', onHoleTransition, { capture: true, passive: true });
 
       var mutTimer = null;
       var mutIdleId = 0;
@@ -2346,6 +2708,11 @@ export function buildNativeWallpaperEngineScript() {
             clearTimeout(resizeTimer);
             resizeTimer = null;
           }
+          if (holeRafId && typeof cancelAnimationFrame === 'function') {
+            try { cancelAnimationFrame(holeRafId); } catch (e) {}
+            holeRafId = 0;
+          }
+          holeSettleUntil = 0;
           return;
         }
         mutPending = false;
@@ -2354,26 +2721,76 @@ export function buildNativeWallpaperEngineScript() {
       };
       document.addEventListener('visibilitychange', onVisibilityChange);
 
+      function nodeHasBrowserHoleHint(node) {
+        if (!node || node.nodeType !== 1) return false;
+        try {
+          if (node.hasAttribute && node.hasAttribute('data-browser-hole')) return true;
+          if (node.querySelector && node.querySelector('[data-browser-hole]')) return true;
+        } catch (e) {}
+        return false;
+      }
+
       var layerObserver = null;
       var COMPOSER_SKIP_SEL = 'textarea,input,[contenteditable="true"],.surface-composer,.surface-composer-card';
       if (typeof MutationObserver === 'function' && document.body) {
         layerObserver = new MutationObserver(function (muts) {
           if (isWpComposing) return;
+          var hasHoleMutation = false;
           if (Array.isArray(muts) && muts.length > 0) {
             var hasOuterMutation = false;
             for (var mi = 0; mi < muts.length; mi++) {
-              var tgt = muts[mi] && muts[mi].target;
+              var m = muts[mi];
+              var tgt = m && m.target;
               var el = tgt && tgt.nodeType === 1 ? tgt : (tgt && tgt.parentElement);
+              if (el && el.id === WP_BACKDROP_ID) continue;
+              if (m && m.type === 'attributes' && m.attributeName === 'data-browser-hole') {
+                hasHoleMutation = true;
+                hasOuterMutation = true;
+                continue;
+              }
+              if (m && m.type === 'childList') {
+                var added = m.addedNodes;
+                var removed = m.removedNodes;
+                var onlySelfBackdrop =
+                  (!removed || removed.length === 0) &&
+                  added && added.length === 1 &&
+                  added[0] && added[0].id === WP_BACKDROP_ID;
+                var onlyRemovedSelfBackdrop =
+                  (!added || added.length === 0) &&
+                  removed && removed.length === 1 &&
+                  removed[0] && removed[0].id === WP_BACKDROP_ID;
+                if (onlySelfBackdrop || onlyRemovedSelfBackdrop) continue;
+                if (!hasHoleMutation && added) {
+                  for (var ai = 0; ai < added.length; ai++) {
+                    if (nodeHasBrowserHoleHint(added[ai])) { hasHoleMutation = true; break; }
+                  }
+                }
+                if (!hasHoleMutation && removed) {
+                  for (var ri = 0; ri < removed.length; ri++) {
+                    if (nodeHasBrowserHoleHint(removed[ri])) { hasHoleMutation = true; break; }
+                  }
+                }
+              }
               if (!el || !el.closest || !el.closest(COMPOSER_SKIP_SEL)) {
                 hasOuterMutation = true;
-                break;
               }
+            }
+            if (hasHoleMutation) {
+              syncBrowserHoles();
+              scheduleHoleSync(480);
+            } else if (holeActive && hasOuterMutation) {
+              scheduleHoleSync(0);
             }
             if (!hasOuterMutation) return;
           }
           scheduleMutScan();
         });
-        layerObserver.observe(document.body, { childList: true, subtree: true });
+        layerObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-browser-hole']
+        });
       }
 
       var topClickTimerA = null;
@@ -2389,9 +2806,10 @@ export function buildNativeWallpaperEngineScript() {
       window.addEventListener('click', onTopBarClick, { capture: true, passive: true });
 
       window.__agyMonLayerEngine = {
-        version: 11,
+        version: 12,
         throttleMs: MUT_THROTTLE_MS,
         scan: scanLayers,
+        syncHoles: syncBrowserHoles,
         stop: function () {
           clearInterval(timer);
           if (mutTimer) { clearTimeout(mutTimer); mutTimer = null; }
@@ -2401,10 +2819,14 @@ export function buildNativeWallpaperEngineScript() {
           if (topClickTimerB) { clearTimeout(topClickTimerB); topClickTimerB = null; }
           mutPending = false;
           if (layerObserver) { layerObserver.disconnect(); layerObserver = null; }
+          clearBrowserHoleBackdrop();
           window.removeEventListener('compositionstart', onWpCompStart, true);
           window.removeEventListener('compositionend', onWpCompEnd, true);
           window.removeEventListener('blur', onWpCompEnd);
           window.removeEventListener('resize', onResize);
+          window.removeEventListener('scroll', onHoleScroll, true);
+          window.removeEventListener('transitionrun', onHoleTransition, true);
+          window.removeEventListener('transitionend', onHoleTransition, true);
           window.removeEventListener('click', onTopBarClick, true);
           document.removeEventListener('visibilitychange', onVisibilityChange);
           var nodes = document.querySelectorAll('[data-agy-mon-layer]');
@@ -2457,6 +2879,11 @@ export function buildNativeWallpaperEngineScript() {
       if (window.__agyMonLayerEngine && typeof window.__agyMonLayerEngine.stop === 'function') {
         try { window.__agyMonLayerEngine.stop(); } catch (e) {}
       }
+      if (document.documentElement && typeof document.documentElement.removeAttribute === 'function') {
+        try { document.documentElement.removeAttribute('data-agy-browser-hole'); } catch (e) {}
+      }
+      var bd = document.getElementById ? document.getElementById('agy-monitor-wp-backdrop') : null;
+      if (bd && bd.parentNode) bd.parentNode.removeChild(bd);
       var el = document.getElementById(STYLE_ID);
       if (el && el.parentNode) el.parentNode.removeChild(el);
       return true;
@@ -6390,7 +6817,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           } else if (!installed || (hostThemeMode !== 'cdp' && (wcOwnedWallpaper.has(wc) || forceStatus))) {
             await wc
               .executeJavaScript(
-                '(() => { try { if (window.__agyMonitorWallpaper) { window.__agyMonitorWallpaper.remove(); } else { if (window.__agyMonLayerEngine) window.__agyMonLayerEngine.stop(); const el = document.getElementById("agy-monitor-cdp-theme"); if (el && el.parentNode) el.parentNode.removeChild(el); } } catch {} })()',
+                '(() => { try { if (window.__agyMonitorWallpaper) { window.__agyMonitorWallpaper.remove(); } else { if (window.__agyMonLayerEngine) window.__agyMonLayerEngine.stop(); if (document.documentElement) document.documentElement.removeAttribute("data-agy-browser-hole"); const bd = document.getElementById("agy-monitor-wp-backdrop"); if (bd && bd.parentNode) bd.parentNode.removeChild(bd); const el = document.getElementById("agy-monitor-cdp-theme"); if (el && el.parentNode) el.parentNode.removeChild(el); } } catch {} })()',
                 false,
               )
               .catch(() => {});

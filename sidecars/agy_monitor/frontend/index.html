@@ -91,6 +91,19 @@
               </svg>
             </button>
             <button
+              class="subnav-changelog-btn subnav-transfer-btn"
+              id="sessionTransferBtn"
+              type="button"
+              title="跨设备会话导出与导入"
+              aria-label="跨设备会话导出与导入"
+              data-i18n-title="sessionTransfer.triggerTitle"
+              data-i18n-aria="sessionTransfer.triggerTitle"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M5.2 2.4v7.8M2.8 4.8 5.2 2.4l2.4 2.4M10.8 13.6V5.8M8.4 11.2l2.4 2.4 2.4-2.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button
               class="subnav-changelog-btn"
               id="changelogBtn"
               type="button"
@@ -413,7 +426,20 @@
                     <span class="session-group-title" data-i18n="sessions.recentTitle">最近活动</span>
                     <span class="session-group-count" id="recentSessionsCount">0</span>
                   </div>
-                  <span class="session-group-sub" data-i18n="sessions.recentSub">完成时间降序</span>
+                  <div class="session-group-actions">
+                    <button
+                      class="favorite-add-btn session-transfer-pill-btn"
+                      id="sessionsHubTransferBtn"
+                      type="button"
+                      title="跨设备会话导出与导入"
+                      data-i18n-title="sessionTransfer.triggerTitle"
+                    >
+                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M5.2 2.4v7.8M2.8 4.8 5.2 2.4l2.4 2.4M10.8 13.6V5.8M8.4 11.2l2.4 2.4 2.4-2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                      </svg>
+                      <span data-i18n="sessionTransfer.btnShort">导入/导出</span>
+                    </button>
+                  </div>
                 </div>
                 <div class="session-list" id="recentSessionsList"></div>
               </section>
@@ -2434,6 +2460,170 @@
             <code class="prompt-manage-storage-path" id="promptManageStoragePath"></code>
           </div>
           <button class="modal-primary-btn" id="promptManageDoneBtn" type="button" data-manage-modal-close data-i18n="common.close">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 弹窗一之三：跨设备会话导出与导入 -->
+    <div class="modal-overlay" id="sessionTransferModal" hidden role="dialog" aria-modal="true" aria-labelledby="sessionTransferTitle">
+      <div class="modal-backdrop" id="sessionTransferBackdrop" data-st-modal-close></div>
+      <div class="modal-dialog st-modal-dialog">
+        <div class="modal-header st-modal-header">
+          <div class="st-title-group">
+            <h3 class="modal-title" id="sessionTransferTitle" data-i18n="sessionTransfer.modalTitle">跨设备会话迁移</h3>
+            <div class="st-tab-bar" role="tablist">
+              <button class="st-tab-btn is-active" type="button" role="tab" data-st-tab="export" aria-selected="true" data-i18n="sessionTransfer.tabExport">导出会话</button>
+              <button class="st-tab-btn" type="button" role="tab" data-st-tab="import" aria-selected="false" data-i18n="sessionTransfer.tabImport">导入会话</button>
+            </div>
+          </div>
+          <button class="modal-close-btn" id="sessionTransferCloseBtn" type="button" data-st-modal-close aria-label="关闭" data-i18n-aria="common.close">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="m4 4 8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- 导出面板 -->
+        <div class="st-pane" id="stExportPane">
+          <div class="st-filter-row">
+            <input
+              type="text"
+              class="st-input st-search-input"
+              id="stExportSearchInput"
+              placeholder="搜索会话标题、项目或 ID…"
+              data-i18n-placeholder="sessionTransfer.searchPlaceholder"
+            />
+            <select class="st-select st-project-filter" id="stExportProjectFilter" aria-label="全部项目" data-i18n-aria="sessionTransfer.allProjects"></select>
+          </div>
+          <div class="st-quick-bar">
+            <div class="st-quick-actions">
+              <button class="st-mini-btn" id="stSelectCurrentBtn" type="button" data-i18n="sessionTransfer.selectCurrent">选中当前会话</button>
+              <button class="st-mini-btn" id="stSelectAllBtn" type="button" data-i18n="sessionTransfer.selectAll">全选当前</button>
+              <button class="st-mini-btn" id="stClearSelectBtn" type="button" data-i18n="sessionTransfer.clearSelect">清空</button>
+            </div>
+            <span class="st-selection-meta" id="stExportSelectionMeta"></span>
+          </div>
+
+          <div class="modal-body st-list-body" id="stExportList"></div>
+
+          <div class="st-options-panel">
+            <div class="st-options-top">
+              <span class="st-options-label" data-i18n="sessionTransfer.modeLabel">打包模式</span>
+              <div class="st-mode-pills" role="group">
+                <button class="st-mode-pill is-active" type="button" data-st-brain-mode="standard" aria-pressed="true" data-i18n="sessionTransfer.modeStandard">标准推荐</button>
+                <button class="st-mode-pill" type="button" data-st-brain-mode="full" aria-pressed="false" data-i18n="sessionTransfer.modeFull">完全体</button>
+                <button class="st-mode-pill" type="button" data-st-brain-mode="slim" aria-pressed="false" data-i18n="sessionTransfer.modeSlim">极速轻量</button>
+              </div>
+              <label class="st-checkbox-label">
+                <input type="checkbox" id="stIncludeSubagentsCheck" checked />
+                <span data-i18n="sessionTransfer.includeSubagents">包含关联子 Agent 会话</span>
+              </label>
+            </div>
+            <div class="st-options-desc" id="stBrainModeDesc" data-i18n="sessionTransfer.modeStandardDesc">打包完整对话、制品、上传图片与转录日志，自动跳过 scratch 等临时大缓存，跨设备通用推荐。</div>
+          </div>
+
+          <div class="st-result-box" id="stExportResultBox" hidden>
+            <div class="st-result-main">
+              <div class="st-result-summary" id="stExportResultSummary"></div>
+              <code class="st-result-path" id="stExportResultPath"></code>
+            </div>
+            <div class="st-result-actions">
+              <button class="st-mini-btn is-primary" id="stDownloadExportBtn" type="button" data-i18n="sessionTransfer.downloadAgain">下载归档</button>
+              <button class="st-mini-btn" id="stOpenExportFolderBtn" type="button" data-i18n="sessionTransfer.openFolder">打开所在目录</button>
+            </div>
+          </div>
+
+          <div class="modal-footer st-modal-footer">
+            <button class="st-mini-btn" type="button" data-st-modal-close data-i18n="common.close">关闭</button>
+            <button class="modal-primary-btn" id="stExportSubmitBtn" type="button" disabled data-i18n="sessionTransfer.exportBtn">导出所选会话</button>
+          </div>
+        </div>
+
+        <!-- 导入面板 -->
+        <div class="st-pane" id="stImportPane" hidden>
+          <div class="st-dropzone" id="stImportDropzone">
+            <input type="file" id="stImportFileInput" accept=".zip,.agysess.zip" hidden />
+            <div class="st-drop-copy">
+              <div class="st-drop-title" data-i18n="sessionTransfer.dropTitle">拖入 .agysess.zip 会话包到此处</div>
+              <div class="st-drop-sub" data-i18n="sessionTransfer.dropSub">支持跨 Windows / macOS / Linux 互传，导入前可预览会话并指定目标项目</div>
+            </div>
+            <button class="st-mini-btn is-primary" id="stChooseFileBtn" type="button" data-i18n="sessionTransfer.chooseFile">选择会话包文件</button>
+          </div>
+
+          <div class="st-local-path-row">
+            <span class="st-local-path-label" data-i18n="sessionTransfer.orLocalPath">或直接输入本机路径</span>
+            <input
+              type="text"
+              class="st-input st-local-path-input"
+              id="stLocalPathInput"
+              placeholder="粘贴本地 .agysess.zip 完整路径（超大归档秒解析）"
+              data-i18n-placeholder="sessionTransfer.localPathPlaceholder"
+            />
+            <button class="st-mini-btn" id="stInspectPathBtn" type="button" data-i18n="sessionTransfer.inspectPathBtn">解析文件</button>
+          </div>
+
+          <div class="st-progress-wrap" id="stUploadProgressWrap" hidden>
+            <div class="st-progress-track">
+              <div class="st-progress-bar" id="stUploadProgressBar"></div>
+            </div>
+            <span class="st-progress-text" id="stUploadProgressText"></span>
+          </div>
+
+          <div class="st-error-box" id="stImportError" hidden></div>
+
+          <div class="st-import-preview" id="stImportPreviewWrap" hidden>
+            <div class="st-archive-meta" id="stImportArchiveMeta"></div>
+            <div class="modal-body st-list-body st-import-list" id="stImportList"></div>
+
+            <div class="st-import-options">
+              <div class="st-field-row">
+                <label class="st-field-label" for="stTargetProjectModeSelect" data-i18n="sessionTransfer.targetProjectLabel">目标项目归属</label>
+                <select class="st-select" id="stTargetProjectModeSelect">
+                  <option value="auto" data-i18n="sessionTransfer.targetAuto">智能匹配本机项目（无匹配归入 Outside of Project）</option>
+                  <option value="existing" data-i18n="sessionTransfer.targetExisting">导入到指定本机项目</option>
+                  <option value="keep_create" data-i18n="sessionTransfer.targetKeepCreate">保留原项目名并新建项目分组</option>
+                </select>
+              </div>
+              <div class="st-field-row" id="stTargetProjectSelectWrap" hidden>
+                <label class="st-field-label" for="stTargetProjectSelect" data-i18n="sessionTransfer.selectLocalProject">选择本机项目</label>
+                <select class="st-select" id="stTargetProjectSelect"></select>
+              </div>
+              <div class="st-field-row" id="stCustomFolderWrap" hidden>
+                <label class="st-field-label" for="stCustomFolderInput" data-i18n="sessionTransfer.customFolderLabel">关联本地目录（可选）</label>
+                <input
+                  type="text"
+                  class="st-input"
+                  id="stCustomFolderInput"
+                  placeholder="留空则创建无路径项目分组，或填本机代码目录"
+                  data-i18n-placeholder="sessionTransfer.customFolderPlaceholder"
+                />
+              </div>
+              <div class="st-field-row">
+                <label class="st-field-label" for="stConflictPolicySelect" data-i18n="sessionTransfer.conflictLabel">同 ID 冲突策略</label>
+                <select class="st-select" id="stConflictPolicySelect">
+                  <option value="clone" data-i18n="sessionTransfer.conflictClone">生成新 ID 作为副本导入（推荐，不覆盖）</option>
+                  <option value="skip" data-i18n="sessionTransfer.conflictSkip">跳过本机已存在会话</option>
+                  <option value="overwrite" data-i18n="sessionTransfer.conflictOverwrite">覆盖同 ID 会话（自动备份旧版）</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-result-box is-import" id="stImportResultBox" hidden>
+            <div class="st-result-summary" id="stImportResultTitle"></div>
+            <div class="st-result-detail" id="stImportResultDetail"></div>
+            <div class="st-import-done-list" id="stImportResultList"></div>
+          </div>
+
+          <div class="modal-footer st-modal-footer">
+            <div class="st-footer-left">
+              <button class="st-mini-btn" id="stImportResetBtn" type="button" hidden data-i18n="sessionTransfer.resetSource">重新选择</button>
+            </div>
+            <div class="st-footer-right">
+              <button class="st-mini-btn" type="button" data-st-modal-close data-i18n="common.close">关闭</button>
+              <button class="modal-primary-btn" id="stImportSubmitBtn" type="button" disabled data-i18n="sessionTransfer.importBtn">开始导入</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
