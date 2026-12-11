@@ -924,10 +924,49 @@ export function createAmbientController(options) {
     if (wrap) wrap.classList.toggle('is-light', isLightTheme);
   }
 
+  var blurPaused = false;
+  var blurDebounceTimer = 0;
+  var blurDebounceMs =
+    typeof opts.blurDebounceMs === 'number' && opts.blurDebounceMs >= 0 ? opts.blurDebounceMs : 1500;
+
+  function isHostFocusInsideEmbeddedFrame() {
+    if (mode !== 'host' || typeof document === 'undefined') return false;
+    var active = document.activeElement;
+    if (!active || !active.tagName) return false;
+    var tag = String(active.tagName).toUpperCase();
+    return tag === 'IFRAME' || tag === 'WEBVIEW';
+  }
+
   function syncPauseState() {
-    var paused = typeof document !== 'undefined' && Boolean(document.hidden);
+    var docHidden = typeof document !== 'undefined' && Boolean(document.hidden);
+    var paused = docHidden || (mode === 'host' && blurPaused);
     if (stageWrap) stageWrap.classList.toggle('is-paused', paused);
     if (composerWrap) composerWrap.classList.toggle('is-paused', paused);
+  }
+
+  function onWindowBlur() {
+    if (mode !== 'host' || disposed) return;
+    if (isHostFocusInsideEmbeddedFrame()) return;
+    if (blurDebounceTimer) clearTimeout(blurDebounceTimer);
+    blurDebounceTimer = setTimeout(function () {
+      blurDebounceTimer = 0;
+      if (disposed) return;
+      if (isHostFocusInsideEmbeddedFrame()) return;
+      if (typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus()) return;
+      blurPaused = true;
+      syncPauseState();
+    }, blurDebounceMs);
+  }
+
+  function onWindowFocusOrPointer() {
+    if (blurDebounceTimer) {
+      clearTimeout(blurDebounceTimer);
+      blurDebounceTimer = 0;
+    }
+    if (blurPaused) {
+      blurPaused = false;
+      syncPauseState();
+    }
   }
 
   function syncStageDom() {
@@ -1136,6 +1175,11 @@ export function createAmbientController(options) {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', onResize, { passive: true });
+    if (mode === 'host') {
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('focus', onWindowFocusOrPointer);
+      window.addEventListener('pointerenter', onWindowFocusOrPointer, { passive: true });
+    }
   }
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibility);
@@ -1204,6 +1248,8 @@ export function createAmbientController(options) {
       disposed = true;
       if (syncGeomTimer) { clearTimeout(syncGeomTimer); syncGeomTimer = 0; }
       if (hideGraceTimer) { clearTimeout(hideGraceTimer); hideGraceTimer = 0; }
+      if (blurDebounceTimer) { clearTimeout(blurDebounceTimer); blurDebounceTimer = 0; }
+      blurPaused = false;
       clearStageDom();
       clearComposerDom();
       if (resizeObs) {
@@ -1212,6 +1258,11 @@ export function createAmbientController(options) {
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('resize', onResize);
+        if (mode === 'host') {
+          window.removeEventListener('blur', onWindowBlur);
+          window.removeEventListener('focus', onWindowFocusOrPointer);
+          window.removeEventListener('pointerenter', onWindowFocusOrPointer);
+        }
       }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);

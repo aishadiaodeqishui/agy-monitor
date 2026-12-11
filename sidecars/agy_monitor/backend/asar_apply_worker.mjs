@@ -118,15 +118,20 @@ export function applyPendingAsarJobOnce(jobPath, { fsMod = rawFs, verifiedCache 
 
   const targetPath = typeof job.targetPath === 'string' ? job.targetPath : '';
   const stagedPath = typeof job.stagedPath === 'string' ? job.stagedPath : '';
-  if (!targetPath || !stagedPath) {
+  const helperScriptPath = typeof job.helperScriptPath === 'string' ? job.helperScriptPath : '';
+  const cleanupJobFiles = (includeStaged = false) => {
+    if (includeStaged) safeUnlinkSync(stagedPath, fsMod);
     safeUnlinkSync(jobPath, fsMod);
+    if (helperScriptPath) safeUnlinkSync(helperScriptPath, fsMod);
+  };
+  if (!targetPath || !stagedPath) {
+    cleanupJobFiles(false);
     return { status: 'invalid' };
   }
 
   const ttlMs = Number(job.ttlMs) > 0 ? Number(job.ttlMs) : DEFAULT_TTL_MS;
   if (Number(job.createdAtMs) > 0 && Date.now() - Number(job.createdAtMs) > ttlMs) {
-    safeUnlinkSync(stagedPath, fsMod);
-    safeUnlinkSync(jobPath, fsMod);
+    cleanupJobFiles(true);
     return { status: 'expired' };
   }
 
@@ -137,13 +142,12 @@ export function applyPendingAsarJobOnce(jobPath, { fsMod = rawFs, verifiedCache 
     stagedStat = null;
   }
   if (!stagedStat || !stagedStat.isFile()) {
-    safeUnlinkSync(jobPath, fsMod);
+    cleanupJobFiles(false);
     return { status: 'missing_staged' };
   }
 
   if (Number(job.pendingSize) > 0 && stagedStat.size !== Number(job.pendingSize)) {
-    safeUnlinkSync(stagedPath, fsMod);
-    safeUnlinkSync(jobPath, fsMod);
+    cleanupJobFiles(true);
     return { status: 'staged_corrupt' };
   }
 
@@ -152,8 +156,7 @@ export function applyPendingAsarJobOnce(jobPath, { fsMod = rawFs, verifiedCache 
     if (!verifiedCache || verifiedCache.key !== cacheKey) {
       const actualSha = sha256FileSync(stagedPath, fsMod);
       if (actualSha !== job.pendingSha256) {
-        safeUnlinkSync(stagedPath, fsMod);
-        safeUnlinkSync(jobPath, fsMod);
+        cleanupJobFiles(true);
         return { status: 'staged_corrupt' };
       }
       if (verifiedCache) verifiedCache.key = cacheKey;
@@ -174,8 +177,7 @@ export function applyPendingAsarJobOnce(jobPath, { fsMod = rawFs, verifiedCache 
       Math.abs(targetStat.mtimeMs - Number(job.expectedTargetMtimeMs)) > 2000;
     if (sizeChanged || mtimeChanged) {
       // Target app.asar was replaced by another process or newer Antigravity update — abort safely.
-      safeUnlinkSync(stagedPath, fsMod);
-      safeUnlinkSync(jobPath, fsMod);
+      cleanupJobFiles(true);
       return { status: 'target_changed' };
     }
   }
@@ -183,7 +185,7 @@ export function applyPendingAsarJobOnce(jobPath, { fsMod = rawFs, verifiedCache 
   try {
     fsMod.renameSync(stagedPath, targetPath);
     cleanupStaleSiblingsSync(targetPath, fsMod);
-    safeUnlinkSync(jobPath, fsMod);
+    cleanupJobFiles(false);
     return { status: 'applied', action: job.action || 'install', targetPath };
   } catch (err) {
     if (isLockError(err)) {

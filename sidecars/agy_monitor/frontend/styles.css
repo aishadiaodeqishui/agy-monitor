@@ -301,6 +301,13 @@ body.host-css-shared.is-fullscreen-console:not(.host-native-fullscreen-cover) .w
   align-items: center;
   gap: 16px;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.subnav-tabs-group::-webkit-scrollbar {
+  display: none;
 }
 
 .subnav-tab {
@@ -345,9 +352,12 @@ body.host-css-shared.is-fullscreen-console:not(.host-native-fullscreen-cover) .w
 .subnav-meta-right {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  margin-left: auto;
   flex: 0 1 auto;
 }
 
@@ -12998,11 +13008,12 @@ html.ui-minimal .monitor-dashboard {
   overflow: hidden;
 }
 
-/* ---------- 顶部单行导航与滑动液态胶囊 ---------- */
+/* ---------- 顶部自适应导航与滑动液态胶囊（宽屏单行，中窄屏平滑紧凑与折行，零裁切溢出） ---------- */
 html.ui-minimal .monitor-subnav {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   padding: 2px 0;
-  gap: 8px;
+  row-gap: 6px;
+  column-gap: 8px;
   min-height: 36px;
   width: 100%;
   max-width: none;
@@ -13016,10 +13027,17 @@ html.ui-minimal .subnav-tabs-group {
   align-items: center;
   gap: 2px;
   padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: 999px;
   background: var(--m-glass);
   border: 1px solid var(--m-edge);
   box-shadow: var(--m-shadow-card);
+}
+
+html.ui-minimal .subnav-tabs-group::-webkit-scrollbar {
+  display: none;
 }
 
 html.ui-minimal .subnav-glider {
@@ -13040,6 +13058,7 @@ html.ui-minimal .subnav-tab {
   z-index: 1;
   height: 27px;
   padding: 0 11px;
+  flex-shrink: 0;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 500;
@@ -13074,8 +13093,12 @@ html.ui-minimal body.is-antiban-accounts-locked .subnav-tab[data-subnav="account
 html.ui-minimal .subnav-meta-right {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
   flex-shrink: 1;
 }
 
@@ -15641,7 +15664,50 @@ html.ui-minimal .tp-modal {
   }
 }
 
+@container aux-pane (max-width: 1040px) {
+  .pet-quick-label {
+    display: none;
+  }
+
+  .pet-quick-btn {
+    padding: 3px 7px;
+  }
+
+  html.ui-minimal .subnav-tab {
+    padding: 0 9px;
+    font-size: 12px;
+  }
+
+  html.ui-minimal .subnav-meta-right {
+    gap: 4px;
+  }
+
+  html.ui-minimal .follow-mode-btn,
+  html.ui-minimal .subnav-memory-btn,
+  html.ui-minimal .subnav-update-btn {
+    padding: 0 8px;
+    font-size: 11px;
+  }
+}
+
 @container aux-pane (max-width: 900px) {
+  html.ui-minimal .subnav-tab {
+    padding: 0 8px;
+  }
+
+  html.ui-minimal .follow-mode-label {
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  html.ui-minimal .subnav-changelog-btn,
+  html.ui-minimal .subnav-repo-btn,
+  html.ui-minimal .subnav-refresh-btn {
+    width: 26px;
+    height: 26px;
+  }
+
   html.ui-minimal #panelGeneral .pie-stage,
   html.ui-minimal #panelGeneral .context-pie-svg {
     width: 112px;

@@ -12,6 +12,7 @@ import {
   buildMainHookScript,
   buildNativeHudRendererScript,
   buildNativeWallpaperEngineScript,
+  buildWindowsOutOfJobPsScript,
   clearHudInjectorCaches,
   COMPOSER_STYLE_IDS,
   computeAsarIntegrity,
@@ -23,10 +24,12 @@ import {
   parseAsar,
   readDevToolsActivePort,
   readNativeHudHeartbeat,
+  readPendingAsarApply,
   repackAsarInMemory,
   resolveWallpaperDataUriForThemes,
   restoreStockAsar,
   restoreStockAsarSync,
+  scheduleDeferredAsarApplySync,
   stageLiveHudAssets,
   stageLiveWallpaperCss,
   writeAsarSafely,
@@ -1989,4 +1992,363 @@ test('hud_injector: three-layer [data-browser-hole] wallpaper cutout preserves u
   fakeWin.__agyMonitorWallpaper.remove();
   assert.equal(rootEl.getAttribute('data-agy-browser-hole'), null, 'wallpaper.remove() must clear data-agy-browser-hole');
   assert.equal(fakeDoc.getElementById('agy-monitor-wp-backdrop'), null, 'wallpaper.remove() must remove #agy-monitor-wp-backdrop');
+});
+
+test('hud_injector (Issue #19): Windows out-of-job WMI/TaskScheduler launcher script, cross-restart miss detection, and manual script cleanup', () => {
+  // 1. PowerShell script safely escapes quotes/Chinese paths, uses WMI Win32_Process + Schedule.Service fallback, and propagates Electron env when needed
+  const psScript = buildWindowsOutOfJobPsScript(
+    "C:\\Users\\O'Neil\\测试目录\\Antigravity.exe",
+    ['D:\\工作区\\asar_apply_worker.mjs', '--job', 'C:\\data\\pending_asar_job.json'],
+    { cwd: 'C:\\Temp', isElectronFallback: true },
+  );
+  assert.match(psScript, /Win32_Process/);
+  assert.match(psScript, /ShowWindow = \[uint16\]0/);
+  assert.match(psScript, /ELECTRON_RUN_AS_NODE=1/);
+  assert.match(psScript, /ELECTRON_NO_ASAR=1/);
+  assert.match(psScript, /Schedule\.Service/);
+  assert.match(psScript, /O''Neil\\测试目录\\Antigravity\.exe/);
+  assert.match(psScript, /AGY_DETACH_OK:wmi:/);
+
+  // 2. scheduleDeferredAsarApplySync tracks detachedFromJob, restartMissCount across restarts, and cleans helper script after apply
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-win-job-detach-'));
+  try {
+    const asarPath = path.join(tmpDir, 'app.asar');
+    const stockBuf = buildSyntheticAsar({
+      'package.json': JSON.stringify({ name: 'antigravity', version: '2.39.0', main: 'dist/main.js' }),
+      'dist/main.js': '"use strict";\nconsole.log("stock 2.39.0");\n',
+    });
+    const patchedBuf = buildSyntheticAsar({
+      'package.json': JSON.stringify({ name: 'antigravity', version: '2.39.0', main: 'dist/main.js' }),
+      'dist/main.js': '"use strict";\nconsole.log("patched 2.39.0");\n',
+    });
+    fs.writeFileSync(asarPath, stockBuf);
+
+    const paths = resolvePaths({
+      appDataDir: path.join(tmpDir, 'appdata'),
+      geminiConfigDir: path.join(tmpDir, 'config'),
+      hostAsarPath: asarPath,
+    });
+    let launcherCalls = 0;
+    paths._spawnWinDetached = () => {
+      launcherCalls += 1;
+      return { ok: true, method: 'wmi', pid: process.pid, detachedFromJob: true };
+    };
+
+    const first = scheduleDeferredAsarApplySync(paths, {
+      targetPath: asarPath,
+      dataBuf: patchedBuf,
+      action: 'install',
+      appVersion: '2.39.0',
+      installedVersion: NATIVE_HUD_VERSION,
+      watchPid: 0,
+    });
+    assert.equal(first.ok, true);
+    if (process.platform === 'win32') {
+      assert.equal(launcherCalls, 1, 'Windows must launch deferred worker via out-of-job launcher');
+      assert.equal(first.spawnMethod, 'wmi');
+      assert.equal(first.detachedFromJob, true);
+      assert.ok(first.helperScriptPath && fs.existsSync(first.helperScriptPath), 'must write apply_pending_asar.cmd helper on Windows');
+    }
+    const stat = fs.statSync(asarPath);
+    const pending1 = readPendingAsarApply(paths, asarPath, stat);
+    assert.ok(pending1);
+    assert.equal(pending1.restartMissCount, 0);
+    assert.equal(pending1.needsManualApply, false);
+
+    // Simulate a previous sidecar PID leaving the exact same unconsumed job across a restart
+    const jobPath = path.join(paths.pluginDataDir, 'pending_asar_job.json');
+    const rawJob = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
+    rawJob.creatorPid = process.pid + 99999;
+    rawJob.detachedFromJob = false;
+    fs.writeFileSync(jobPath, JSON.stringify(rawJob, null, 2), 'utf8');
+
+    const second = scheduleDeferredAsarApplySync(paths, {
+      targetPath: asarPath,
+      dataBuf: patchedBuf,
+      action: 'install',
+      appVersion: '2.39.0',
+      installedVersion: NATIVE_HUD_VERSION,
+      watchPid: 0,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.restartMissCount, 1, 'unconsumed job across different sidecar PIDs must increment restartMissCount');
+    const pending2 = readPendingAsarApply(paths, asarPath, stat);
+    assert.equal(pending2.restartMissCount, 1);
+    assert.equal(pending2.needsManualApply, true, 'repeated unconsumed job across restart must surface needsManualApply warning');
+
+    // Applying the job removes pending_asar_job.json and helper script cleanly
+    const helperBefore = pending2.helperScriptPath;
+    const applyRes = applyPendingAsarJobOnce(jobPath);
+    assert.equal(applyRes.status, 'applied');
+    assert.equal(fs.existsSync(jobPath), false);
+    if (helperBefore) {
+      assert.equal(fs.existsSync(helperBefore), false, 'applyPendingAsarJobOnce must clean up apply_pending_asar.cmd after apply');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hud_injector (Issue #19): syncComposerAuxNodes ignores Radix tooltips, sidebar hovercards, and empty positioning shells while styling real composer menus', () => {
+  const rendererSrc = buildNativeHudRendererScript();
+  const startIdx = rendererSrc.indexOf('var EXPLICIT_COMPOSER_PANEL_SEL =');
+  const endIdx = rendererSrc.indexOf('function applyComposerStyle()');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'must locate composer popup discovery functions in HUD renderer script');
+  const snippet = rendererSrc.slice(startIdx, endIdx);
+
+  const makeEl = (tag, { id = '', className = '', attrs = {}, rect = null, computed = null, text = '' } = {}) => {
+    const attrMap = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    if (id) attrMap.set('id', id);
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id,
+      className,
+      children: [],
+      parentElement: null,
+      _rect: rect || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+      _computed: computed || {
+        display: 'block',
+        visibility: 'visible',
+        opacity: '1',
+        pointerEvents: 'auto',
+        position: 'static',
+        zIndex: 'auto',
+        backgroundColor: 'rgba(0, 0, 0, 0)',
+        borderTopWidth: '0px',
+        borderLeftWidth: '0px',
+        borderRightWidth: '0px',
+        borderBottomWidth: '0px',
+        boxShadow: 'none',
+        transform: 'none',
+      },
+      _text: text,
+      get textContent() {
+        return this._text + this.children.map((c) => c.textContent).join('');
+      },
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      },
+      getAttribute(k) {
+        return attrMap.has(k) ? attrMap.get(k) : null;
+      },
+      setAttribute(k, v) {
+        attrMap.set(k, String(v));
+        if (k === 'id') this.id = String(v);
+      },
+      removeAttribute(k) {
+        attrMap.delete(k);
+      },
+      hasAttribute(k) {
+        return attrMap.has(k);
+      },
+      getBoundingClientRect() {
+        return this._rect;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      matches(sel) {
+        return sel.split(',').some((rawPart) => {
+          const part = rawPart.trim();
+          if (!part) return false;
+          if (part.startsWith('.')) return this.className.split(/\s+/).includes(part.slice(1));
+          if (part.startsWith('#')) return this.id === part.slice(1);
+          if (part === 'button' || part === 'div' || part === 'section' || part === 'aside' || part === 'span' || part === 'li' || part === 'input' || part === 'textarea' || part === 'select' || part === 'iframe' || part === 'webview') {
+            return this.tagName === part.toUpperCase();
+          }
+          if (part === 'a[href]') return this.tagName === 'A' && this.hasAttribute('href');
+          if (part === '[role="dialog"]:not([aria-modal="true"])') {
+            return this.getAttribute('role') === 'dialog' && this.getAttribute('aria-modal') !== 'true';
+          }
+          const eqM = part.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/);
+          if (eqM) return this.getAttribute(eqM[1]) === eqM[2];
+          const eqInsensitive = part.match(/^\[role="listbox"\]\[aria-label\*="([^"]+)"(?:\s+i)?\]$/);
+          if (eqInsensitive) {
+            return (
+              this.getAttribute('role') === 'listbox' &&
+              String(this.getAttribute('aria-label') || '').toLowerCase().includes(eqInsensitive[1].toLowerCase())
+            );
+          }
+          const bareM = part.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+          if (bareM) return this.hasAttribute(bareM[1]);
+          return false;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const matchNode = (el) =>
+          parts.some((p) => {
+            const childM = p.match(/^(.+)\s+>\s+\*$/);
+            if (childM) {
+              return Boolean(el.parentElement && el.parentElement.matches(childM[1].trim()));
+            }
+            return el.matches(p);
+          });
+        const walk = (root) => {
+          for (const ch of root.children) {
+            if (matchNode(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+    };
+    return node;
+  };
+
+  const docEl = makeEl('html');
+  const body = makeEl('body');
+  docEl.appendChild(body);
+
+  const nav = makeEl('nav', {
+    attrs: { role: 'navigation' },
+    rect: { left: 0, top: 0, right: 260, bottom: 900, width: 260, height: 900 },
+  });
+  body.appendChild(nav);
+
+  const composerWrap = makeEl('div', {
+    className: 'surface-composer',
+    rect: { left: 300, top: 760, right: 1020, bottom: 870, width: 720, height: 110 },
+  });
+  const composerCard = makeEl('div', {
+    className: 'surface-composer-card',
+    rect: { left: 310, top: 770, right: 1010, bottom: 860, width: 700, height: 90 },
+  });
+  composerWrap.appendChild(composerCard);
+  body.appendChild(composerWrap);
+
+  // Case 1 (Figure 2): Left-sidebar conversation Radix Tooltip protruding across composer left boundary
+  const sidebarTipWrap = makeEl('div', {
+    attrs: { 'data-radix-popper-content-wrapper': '' },
+    computed: { position: 'fixed', zIndex: '50', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', transform: 'translate(268px, 680px)' },
+  });
+  const sidebarTipContent = makeEl('div', {
+    className: 'rounded-lg border bg-popover',
+    attrs: { 'data-side': 'right', 'data-state': 'delayed-open' },
+    text: 'Antigravity汉化包 更新于 12月8日',
+    rect: { left: 268, top: 680, right: 490, bottom: 760, width: 222, height: 80 },
+    computed: { position: 'relative', zIndex: '50', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', backgroundColor: 'rgb(28, 30, 38)', borderTopWidth: '1px', boxShadow: '0 4px 12px rgba(0,0,0,0.4)' },
+  });
+  sidebarTipContent.appendChild(makeEl('span', { attrs: { role: 'tooltip' }, text: 'Antigravity汉化包' }));
+  sidebarTipWrap.appendChild(sidebarTipContent);
+  body.appendChild(sidebarTipWrap);
+
+  // Case 2 (Figure 1): /compact hover Radix Tooltip sitting directly above composer
+  const compactTipWrap = makeEl('div', {
+    attrs: { 'data-radix-popper-content-wrapper': '' },
+    computed: { position: 'fixed', zIndex: '50', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', transform: 'translate(312px, 700px)' },
+  });
+  const compactTipContent = makeEl('div', {
+    className: 'rounded-md border bg-popover',
+    attrs: { 'data-side': 'top', 'data-state': 'delayed-open' },
+    text: 'Compact the conversation now (summarize history to free up the context window).',
+    rect: { left: 312, top: 700, right: 640, bottom: 758, width: 328, height: 58 },
+    computed: { position: 'relative', zIndex: '50', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', backgroundColor: 'rgb(28, 30, 38)', borderTopWidth: '1px', boxShadow: '0 4px 12px rgba(0,0,0,0.4)' },
+  });
+  compactTipContent.appendChild(makeEl('span', { attrs: { role: 'tooltip' }, text: 'Compact the conversation now' }));
+  compactTipWrap.appendChild(compactTipContent);
+  body.appendChild(compactTipWrap);
+
+  // Case 3 (Figure 1 & 2 blank rainbow box): Empty transparent fixed positioning div adjacent to popups
+  const emptyGhostDiv = makeEl('div', {
+    attrs: { 'data-state': 'open', 'data-side': 'top' },
+    text: '',
+    rect: { left: 360, top: 460, right: 720, bottom: 750, width: 360, height: 290 },
+    computed: { position: 'fixed', zIndex: '40', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', backgroundColor: 'rgba(0, 0, 0, 0)', borderTopWidth: '0px', boxShadow: 'none', transform: 'none' },
+  });
+  body.appendChild(emptyGhostDiv);
+
+  const fakeDoc = {
+    documentElement: docEl,
+    body,
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    getElementById: (id) => body.querySelector(`#${id}`),
+  };
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 900,
+    document: fakeDoc,
+    getComputedStyle: (el) => el._computed,
+    Math,
+    parseFloat,
+    parseInt,
+    Boolean,
+    String,
+  };
+  fakeWin.window = fakeWin;
+
+  const sandbox = {
+    window: fakeWin,
+    document: fakeDoc,
+    host: makeEl('div', { attrs: { 'data-theme': 'dark' } }),
+    observedFooter: null,
+    ambientCtrl: null,
+    activeComposerPopupCount: 0,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(`${snippet}\nthis.syncComposerAuxNodes = syncComposerAuxNodes;`, sandbox);
+
+  // First pass: only tooltips + empty ghost div exist -> ZERO nodes may receive data-agy-composer-popup="1"
+  sandbox.syncComposerAuxNodes();
+  assert.equal(sidebarTipContent.getAttribute('data-agy-composer-popup'), null, 'sidebar Radix tooltip must NOT be styled as composer popup');
+  assert.equal(compactTipContent.getAttribute('data-agy-composer-popup'), null, '/compact Radix tooltip must NOT be styled as composer popup');
+  assert.equal(emptyGhostDiv.getAttribute('data-agy-composer-popup'), null, 'empty transparent positioning div must NOT become a styled blank frame');
+  assert.equal(sandbox.activeComposerPopupCount, 0);
+
+  // Second pass: open a real model-selector-panel + visible usage submenu flyout -> both MUST be styled while tooltips & empty ghost remain excluded
+  const modelWrap = makeEl('div', {
+    attrs: { 'data-radix-popper-content-wrapper': '' },
+    computed: { position: 'fixed', zIndex: '60', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', transform: 'translate(320px, 470px)' },
+  });
+  const modelPanel = makeEl('div', {
+    className: 'rounded-xl border bg-popover',
+    attrs: { 'data-testid': 'model-selector-panel', 'data-state': 'open' },
+    text: 'Gemini 4 Neon',
+    rect: { left: 320, top: 470, right: 560, bottom: 755, width: 240, height: 285 },
+    computed: { position: 'relative', zIndex: '60', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', backgroundColor: 'rgb(22, 24, 32)', borderTopWidth: '1px', boxShadow: '0 8px 24px rgba(0,0,0,0.5)' },
+  });
+  modelPanel.appendChild(makeEl('button', { text: 'Gemini 4 Neon' }));
+  modelWrap.appendChild(modelPanel);
+  body.appendChild(modelWrap);
+
+  const usageFlyout = makeEl('div', {
+    className: 'rounded-xl border bg-popover',
+    attrs: { 'data-side': 'right', 'data-state': 'open' },
+    text: '查看用量明细 98%',
+    rect: { left: 568, top: 520, right: 780, bottom: 720, width: 212, height: 200 },
+    computed: { position: 'fixed', zIndex: '65', display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', backgroundColor: 'rgb(22, 24, 32)', borderTopWidth: '1px', boxShadow: '0 8px 24px rgba(0,0,0,0.5)' },
+  });
+  body.appendChild(usageFlyout);
+
+  sandbox.syncComposerAuxNodes();
+  assert.equal(modelPanel.getAttribute('data-agy-composer-popup'), '1', 'real model-selector-panel must still be styled');
+  assert.equal(usageFlyout.getAttribute('data-agy-composer-popup'), '1', 'visible cascading usage flyout must still be styled');
+  assert.equal(sidebarTipContent.getAttribute('data-agy-composer-popup'), null, 'sidebar tooltip must remain excluded even while composer popup is open');
+  assert.equal(compactTipContent.getAttribute('data-agy-composer-popup'), null, '/compact tooltip must remain excluded even while composer popup is open');
+  assert.equal(emptyGhostDiv.getAttribute('data-agy-composer-popup'), null, 'empty ghost div must remain excluded even during 2-pass cascading scan');
 });

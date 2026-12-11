@@ -12,6 +12,29 @@ import {
   renderAmbientPreviewCanvas,
 } from "./ambient_engine.js";
 
+const UI_STYLE_STORAGE_KEY = "agy_monitor_ui_style";
+const THEME_SYNC_TS_STORAGE_KEY = "agy_monitor_theme_sync_ts";
+
+function notifySiblingConsoles() {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem?.(THEME_SYNC_TS_STORAGE_KEY, String(Date.now()));
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function readCachedUiStyle() {
+  try {
+    const saved = typeof window !== "undefined" ? window.localStorage?.getItem?.(UI_STYLE_STORAGE_KEY) : "";
+    if (saved === "classic" || saved === "minimal") return saved;
+  } catch {
+    // Ignore storage restrictions
+  }
+  return "";
+}
+
 const BUILTIN_PALETTES = [
   {
     id: "default",
@@ -702,6 +725,16 @@ export function createThemeStudio({
   let lastPersistDispatchAt = 0;
   let destroyed = false;
   let backdropStatusInFlight = false;
+  let hasHydrated = false;
+  let uiStyleUserMutated = false;
+  let pendingUserUiStyleSwitch = false;
+  let lastAppliedUiStyle =
+    typeof document !== "undefined" &&
+    (document.documentElement?.classList?.contains?.("ui-classic") ||
+      document.documentElement?.getAttribute?.("data-ui-style") === "classic")
+      ? "classic"
+      : "minimal";
+  const initialUiStyle = readCachedUiStyle() || lastAppliedUiStyle;
   const trackedTimers = new Set();
   const cleanups = [];
 
@@ -739,7 +772,7 @@ export function createThemeStudio({
     dim: 0,
     radius: 10,
     fit: "cover",
-    uiStyle: "minimal",
+    uiStyle: initialUiStyle,
     composerStyle: "default",
     composerTweaks: { radius: null, borderWidth: null, blur: null, padding: null, shadow: null },
     customComposerStyles: [],
@@ -1165,38 +1198,44 @@ export function createThemeStudio({
     composerStyleGrid.appendChild(createBtn);
   };
 
-  const buildPayload = () => ({
-    activePaletteId: state.activePaletteId,
-    colors: { ...state.colors },
-    syncGlobal: Boolean(state.syncGlobal),
-    followHostTheme: Boolean(state.syncGlobal),
-    backdropEnabled: Boolean(state.backdropEnabled),
-    hudEnabled: state.hudEnabled !== false,
-    hudInjectionMode: state.hudInjectionMode || "asar",
-    hudAutoReinject: state.hudAutoReinject !== false,
-    hostThemeMode:
-      state.hostThemeMode === "cdp" || state.hostThemeMode === "backdrop" ? state.hostThemeMode : "inject",
-    cdpPort: state.cdpPort || 9229,
-    hostBlendPct: state.hostBlendPct,
-    activeWallpaperId: state.activeWallpaperId || null,
-    opacity: state.opacity,
-    blur: state.blur,
-    dim: state.dim,
-    radius: state.radius,
-    fit: state.fit,
-    uiStyle: state.uiStyle === "classic" ? "classic" : "minimal",
-    composerStyle: isKnownComposerStyleId(state.composerStyle) ? state.composerStyle : "default",
-    composerTweaks: { ...state.composerTweaks },
-    ambientEffect: state.ambientEffect,
-    ambientIntensity: state.ambientIntensity,
-    ambientComposerDecor: Boolean(state.ambientScopeComposer),
-    ambientInteractive: Boolean(state.ambientInteractive),
-    ambientSidebarSync: Boolean(state.ambientScopeConsole),
-    ambientScopeConsole: Boolean(state.ambientScopeConsole),
-    ambientScopeHostWindow: Boolean(state.ambientScopeHostWindow),
-    ambientScopeComposer: Boolean(state.ambientScopeComposer),
-    ambientScopeFullscreen: Boolean(state.ambientScopeFullscreen),
-  });
+  const buildPayload = () => {
+    const payload = {
+      activePaletteId: state.activePaletteId,
+      colors: { ...state.colors },
+      syncGlobal: Boolean(state.syncGlobal),
+      followHostTheme: Boolean(state.syncGlobal),
+      backdropEnabled: Boolean(state.backdropEnabled),
+      hudEnabled: state.hudEnabled !== false,
+      hudInjectionMode: state.hudInjectionMode || "asar",
+      hudAutoReinject: state.hudAutoReinject !== false,
+      hostThemeMode:
+        state.hostThemeMode === "cdp" || state.hostThemeMode === "backdrop" ? state.hostThemeMode : "inject",
+      cdpPort: state.cdpPort || 9229,
+      hostBlendPct: state.hostBlendPct,
+      activeWallpaperId: state.activeWallpaperId || null,
+      opacity: state.opacity,
+      blur: state.blur,
+      dim: state.dim,
+      radius: state.radius,
+      fit: state.fit,
+      composerStyle: isKnownComposerStyleId(state.composerStyle) ? state.composerStyle : "default",
+      composerTweaks: { ...state.composerTweaks },
+      ambientEffect: state.ambientEffect,
+      ambientIntensity: state.ambientIntensity,
+      ambientComposerDecor: Boolean(state.ambientScopeComposer),
+      ambientInteractive: Boolean(state.ambientInteractive),
+      ambientSidebarSync: Boolean(state.ambientScopeConsole),
+      ambientScopeConsole: Boolean(state.ambientScopeConsole),
+      ambientScopeHostWindow: Boolean(state.ambientScopeHostWindow),
+      ambientScopeComposer: Boolean(state.ambientScopeComposer),
+      ambientScopeFullscreen: Boolean(state.ambientScopeFullscreen),
+    };
+    // Guard against clobbering persisted uiStyle on disk before initial preferences hydration finishes
+    if (hasHydrated || uiStyleUserMutated) {
+      payload.uiStyle = state.uiStyle === "classic" ? "classic" : "minimal";
+    }
+    return payload;
+  };
 
   const ambientStageCtrl = workspaceAmbientStage
     ? createAmbientController({ mode: "sidecar", container: workspaceAmbientStage })
@@ -1382,6 +1421,9 @@ export function createThemeStudio({
     const cdpTransport = String(cdp.transport || "direct");
     const nativeWpAlive = Boolean(nh.heartbeat?.wallpaperAlive);
     const asarInstalledWp = nh.state === "installed" || nh.pendingApply?.action === "install";
+    const pendingManualApply = Boolean(nh.pendingApply?.needsManualApply);
+    const pendingHelperPath =
+      typeof nh.pendingApply?.helperScriptPath === "string" ? nh.pendingApply.helperScriptPath : "";
     const asarVerWp = nh.installedVersion || nh.currentVersion || "2.1.0";
     const quickCmd = isCdp
       ? (typeof cdp.launchCommand === "string" ? cdp.launchCommand : "")
@@ -1458,6 +1500,9 @@ export function createThemeStudio({
         } else if (cdpStyleLive) {
           badgeCls = "boundary-badge is-synced";
           badgeText = tr("backdrop.statusInjectHotLive", "热注入已生效", "Hot-Inject Live");
+        } else if (asarInstalledWp && pendingManualApply) {
+          badgeCls = "boundary-badge is-scoped";
+          badgeText = tr("backdrop.statusInjectManual", "待手动落盘", "Manual Apply Needed");
         } else if (asarInstalledWp) {
           badgeCls = "boundary-badge is-scoped";
           badgeText = tr("backdrop.statusInjectPending", "已持久化 · 重启生效", "Persisted · Restart AGY");
@@ -1531,6 +1576,13 @@ export function createThemeStudio({
             "壁纸已生效，下次重启后直接自动加载。",
             "Wallpaper active; auto-loads after next restart.",
             { ver: asarVerWp }
+          );
+        } else if (asarInstalledWp && pendingManualApply) {
+          backdropStatusHint.textContent = tr(
+            "backdrop.descInjectManual",
+            "自动落盘受限于 Windows 进程组策略，请彻底关闭 Antigravity 后双击运行落盘脚本「{path}」完成替换。",
+            "Auto-apply was blocked by Windows Job Object policy. Fully quit Antigravity, then run \"{path}\" to finish applying.",
+            { path: pendingHelperPath || "apply_pending_asar.cmd" }
           );
         } else if (asarInstalledWp) {
           backdropStatusHint.textContent = tr(
@@ -1719,6 +1771,9 @@ export function createThemeStudio({
       } else if (cdpHudLive) {
         cls = "boundary-badge is-synced";
         txt = tr("nativeHud.statusCdpLive", "CDP 热注入运行中", "CDP Hot-Inject Active");
+      } else if (hudMode === "asar" && asarInstalled && pendingManualApply) {
+        cls = "boundary-badge is-scoped";
+        txt = tr("nativeHud.statusManualApply", "待手动落盘", "Manual Apply Needed");
       } else if (hudMode === "asar" && asarInstalled) {
         cls = "boundary-badge is-scoped";
         txt = tr("nativeHud.statusPendingRestart", "已持久化 · 重启后免捷径生效", "Persisted · Restart AGY");
@@ -1765,6 +1820,13 @@ export function createThemeStudio({
           "状态栏已临时生效；{persistHint}",
           "HUD is live; {persistHint}",
           { persistHint }
+        );
+      } else if (hudMode === "asar" && asarInstalled && pendingManualApply) {
+        nativeHudStatusHint.textContent = tr(
+          "nativeHud.descManualApply",
+          "自动落盘受限于 Windows 进程组策略，请彻底关闭 Antigravity 后双击运行落盘脚本「{path}」完成替换。",
+          "Auto-apply was blocked by Windows Job Object policy. Fully quit Antigravity, then run \"{path}\" to finish applying.",
+          { path: pendingHelperPath || "apply_pending_asar.cmd" }
         );
       } else if (hudMode === "asar" && asarInstalled) {
         nativeHudStatusHint.textContent = tr(
@@ -1871,15 +1933,31 @@ export function createThemeStudio({
     rootStyle.setProperty("color-scheme", canvasIsLight ? "light" : "dark");
     document.documentElement.classList.toggle("is-light-canvas", canvasIsLight);
     const resolvedUiStyle = state.uiStyle === "classic" ? "classic" : "minimal";
+    const uiStyleChanged = resolvedUiStyle !== lastAppliedUiStyle;
+    lastAppliedUiStyle = resolvedUiStyle;
     document.documentElement.setAttribute("data-ui-style", resolvedUiStyle);
     document.documentElement.classList.toggle("ui-minimal", resolvedUiStyle === "minimal");
     document.documentElement.classList.toggle("ui-classic", resolvedUiStyle === "classic");
+    if (hasHydrated || uiStyleUserMutated) {
+      try {
+        window?.localStorage?.setItem?.(UI_STYLE_STORAGE_KEY, resolvedUiStyle);
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
     if (uiStyleSelector) {
       uiStyleSelector.querySelectorAll("[data-ui-style]").forEach((btn) => {
         const isCurrent = btn.getAttribute("data-ui-style") === resolvedUiStyle;
         btn.classList.toggle("is-active", isCurrent);
         btn.setAttribute("aria-selected", String(isCurrent));
       });
+    }
+    if (uiStyleChanged) {
+      const isUserSwitch = pendingUserUiStyleSwitch;
+      pendingUserUiStyleSwitch = false;
+      onUiStyleChange?.(resolvedUiStyle, { isUserSwitch });
+    } else {
+      pendingUserUiStyleSwitch = false;
     }
     const resolvedComposerStyle = COMPOSER_STYLE_SET.has(state.composerStyle) ? state.composerStyle : "default";
     if (previewStage) {
@@ -2083,6 +2161,7 @@ export function createThemeStudio({
     if (themeState.uiStyle === "minimal" || themeState.uiStyle === "classic") {
       state.uiStyle = themeState.uiStyle;
     }
+    hasHydrated = true;
     if (Array.isArray(themeState.customComposerStyles)) {
       state.customComposerStyles = themeState.customComposerStyles.filter((item) => item && item.id);
     }
@@ -2204,6 +2283,7 @@ export function createThemeStudio({
         renderPaletteChips();
       }
       renderBackdropCompanion();
+      notifySiblingConsoles();
       if (!silent) {
         setInlineSaveStatus(
           saveAsNewPaletteName
@@ -3191,9 +3271,11 @@ export function createThemeStudio({
         const nextStyle = btn.getAttribute("data-ui-style") === "classic" ? "classic" : "minimal";
         if (nextStyle === state.uiStyle) return;
         mutationSeq += 1;
+        uiStyleUserMutated = true;
+        pendingUserUiStyleSwitch = true;
         state.uiStyle = nextStyle;
         applyTheme();
-        onUiStyleChange?.(nextStyle);
+        notifySiblingConsoles();
         persistTheme({ silent: true });
         const styleLabel =
           nextStyle === "classic"

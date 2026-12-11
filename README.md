@@ -51,6 +51,12 @@
 
 ## 版本更新日志（Changelog）
 
+### `v1.6.1`（2026-12-11）— 修复 Issue #19（Windows 脱离 Job 延迟注入、经典旧版回弹、气泡误染与失焦省 GPU）、窄屏顶栏防溢出及跨会话界面实时同步
+- **修复 Windows 更新后原生注入不生效（Issue #19 · 脱离 Job Object 延迟应用）**：解决 Antigravity 宿主将子进程绑定至 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 导致 `asar_apply_worker` 随宿主退出被强杀的问题；新增无窗口 WMI `Win32_Process.Create` + 计划任务 `Schedule.Service` COM 脱离 Job 启动链路（自动合并 Electron 环境变量），并生成一次性兜底脚本 `apply_pending_asar.cmd` 与跨重启人工应用指引。
+- **修复经典旧版回弹与多会话缓存侧边栏样式不同步（Issue #19 + 跨会话实时同步）**：冷启动预读 `localStorage` 并拦截水合前未就绪的覆盖保存，水合态正确触发 `onUiStyleChange` 修复「经典旧版」退回极简圆环；新增 `configStamp`、`visibilitychange`、`focus`/`pointerenter` 与 `storage` 四通道联动，任意会话切换界面风格、主题或上下文新旧样式后，已打开缓存的其他会话控制台即时同步。
+- **修复非默认输入框样式误染悬浮提示窗与空白彩框（Issue #19 · 原生 HUD `v2.6.5`）**：修正 Radix Tooltip 子代 `[role="tooltip"]` 排除判定，过滤左侧栏右探气泡、无交互控件 HoverCard 与空/透明定位容器，彻底消除悬停 `/compact` 或左侧会话项时误染提示窗及凭空生成巨型空白彩框的问题，保留模型/权限面板与级联「用量」子菜单。
+- **修复中等分辨率顶栏右侧图标被挤出画面 & 宿主失焦暂停氛围特效降 GPU 占用**：移除极简顶栏硬性 `nowrap` 并补充 `≤1040px` / `≤900px` 渐进紧凑断点、自适应折行与 `ResizeObserver` 滑块重算，杜绝 `GitHub` 与刷新按钮溢出裁切；桌面宿主窗口失焦 `1.5s` 后自动暂停 CSS 氛围动画（内置 `iframe`/`webview` 聚焦不误停），切回即时恢复降低后台 GPU 负载。
+
 ### `v1.6.0`（2026-12-10）— 跨设备会话导出与导入（`.agysess.zip`）& 修复壁纸模式下子 Agent 内置浏览器不可见
 - **跨设备会话导出与导入（顶部工具栏 +「通用」页「最近活动」快捷入口）**：新增零依赖 `.agysess.zip` 会话归档迁移引擎（支持 Windows / macOS / Linux 跨端互传），导出活跃会话前在临时副本完成 SQLite `WAL checkpoint` 与完整性校验且自动归位 `IDLE` 并剥离设备私有 `permissionGrants`；提供「标准推荐 / 完全体 / 极速轻量」三档打包模式及「包含关联子 Agent 会话」开关，支持浏览器直接下载与一键打开导出目录。
 - **导入预检、跨机项目映射与防冲突策略**：支持拖入/选择文件（2 MB 分片上传，大归档不爆内存）或粘贴本地路径秒解析；导入前可预览归档内所有会话与同 ID 冲突状态，支持「智能匹配本机项目（无匹配归入 `Outside of Project`）/ 指定本机项目 / 保留原项目名新建分组」与「副本新 ID（连同子代理父子链一并重映射）/ 跳过 / 覆盖并自动备份」，线协议无损重写 `project_id`、`workspace_uris`、`raw_summary`、`trajectory_metadata_blob`、`conversations_fts` 及 `agyhub_summaries_proto.pb`（并清理旧墓碑），导入后可直接一键打开会话。

@@ -3222,3 +3222,263 @@ test('frontend DOM: session transfer modal renders catalog, exports archive, ins
     globalThis.URL = prevUrl;
   }
 });
+
+test('frontend DOM (Issue #19): hydrating uiStyle="classic" notifies onUiStyleChange so context pie switches from ring to classic pie and avoids clobbering disk before hydration', async () => {
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+  const { document } = createMiniDom(html);
+  const store = new Map();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+
+  const savedPayloads = [];
+  const apiFetch = async (url, opts = {}) => {
+    if (url === '/api/theme/save') {
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      savedPayloads.push(body);
+      return { ok: true, status: 200, async json() { return { ok: true, themeState: { uiStyle: 'classic', ...(body.themeState || {}) } }; } };
+    }
+    return { ok: true, status: 200, async json() { return { ok: true }; } };
+  };
+
+  try {
+    globalThis.document = document;
+    globalThis.window = {
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => { store.set(k, String(v)); },
+        removeItem: (k) => { store.delete(k); },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.requestAnimationFrame = undefined;
+    globalThis.cancelAnimationFrame = undefined;
+
+    const { createContextPie } = await import(
+      `${pathToFileURL(path.join(FRONTEND_DIR, 'components', 'context_pie.js')).href}?issue19=${Date.now()}`
+    );
+    const { createThemeStudio } = await import(
+      `${pathToFileURL(path.join(FRONTEND_DIR, 'components', 'theme_studio.js')).href}?issue19=${Date.now()}`
+    );
+
+    const card = document.getElementById('contextPieCard');
+    const pie = createContextPie({ apiFetch });
+    pie.update({
+      windowCap: 512000,
+      totalUsed: 120000,
+      segments: { systemBase: 14000, rulesAddon: 800, userHistory: 5200, toolsAndOutputs: 100000 },
+    });
+
+    // Cold boot starts with index.html default ui-minimal -> context pie initially defaults to ring
+    document.documentElement.classList.add('ui-minimal');
+    document.documentElement.setAttribute('data-ui-style', 'minimal');
+    assert.equal(document.documentElement.classList.contains('ui-minimal'), true);
+    assert.equal(card.getAttribute('data-pie-style'), 'ring');
+
+    const uiStyleChanges = [];
+    const studio = createThemeStudio({
+      apiFetch,
+      onUiStyleChange: (nextStyle, meta = {}) => {
+        uiStyleChanges.push({ nextStyle, isUserSwitch: Boolean(meta?.isUserSwitch) });
+        pie.syncUiStyle({ clearExplicit: Boolean(meta?.isUserSwitch) });
+      },
+    });
+
+    // Triggering another setting before preferences hydrate must NOT emit uiStyle: "minimal" to clobber disk
+    const syncGlobalBtn = document.getElementById('themeSyncGlobalBtn');
+    assert.ok(syncGlobalBtn);
+    syncGlobalBtn.dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(savedPayloads.length >= 1);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(savedPayloads[0].themeState, 'uiStyle'),
+      false,
+      'pre-hydration save must omit default uiStyle so persisted classic mode on disk is never overwritten',
+    );
+
+    // Hydrating preferences with uiStyle: "classic" must switch html to ui-classic AND fire onUiStyleChange -> pie chart restored
+    studio.update({
+      themeState: {
+        uiStyle: 'classic',
+      },
+    });
+    assert.equal(document.documentElement.classList.contains('ui-classic'), true);
+    assert.equal(document.documentElement.getAttribute('data-ui-style'), 'classic');
+    assert.equal(card.getAttribute('data-pie-style'), 'pie', 'context pie must switch back to classic pie on hydration');
+    assert.equal(pie.getPieStyle(), 'pie');
+    assert.equal(store.get('agy_monitor_ui_style'), 'classic');
+    assert.ok(uiStyleChanges.some((c) => c.nextStyle === 'classic' && c.isUserSwitch === false));
+
+    // Manual user switch on UI style selector clears stale explicit pie override and syncs cleanly
+    const toggleBtn = document.getElementById('ctxStyleToggleBtn');
+    toggleBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.equal(pie.getPieStyle(), 'ring');
+    const minimalBtn = document.querySelector('#uiStyleSelector [data-ui-style="minimal"]');
+    const classicBtn = document.querySelector('#uiStyleSelector [data-ui-style="classic"]');
+    minimalBtn.dispatchEvent({ type: 'click' });
+    assert.equal(pie.getPieStyle(), 'ring');
+    classicBtn.dispatchEvent({ type: 'click' });
+    assert.equal(pie.getPieStyle(), 'pie', 'explicitly switching back to Classic UI must restore classic pie');
+
+    studio.destroy();
+    pie.destroy();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+test('frontend CSS: top subnav and right toolbar always allow wrapping so icons are never clipped off-screen at intermediate widths', () => {
+  const css = fs.readFileSync(STYLES_CSS_PATH, 'utf8');
+  const minimalSubnavMatch = css.match(/html\.ui-minimal\s+\.monitor-subnav\s*\{([^}]*)\}/);
+  assert.ok(minimalSubnavMatch, 'must define html.ui-minimal .monitor-subnav');
+  assert.doesNotMatch(
+    minimalSubnavMatch[1],
+    /flex-wrap:\s*nowrap/i,
+    'html.ui-minimal .monitor-subnav must wrap instead of clipping rightmost icons off-screen',
+  );
+  assert.match(minimalSubnavMatch[1], /flex-wrap:\s*wrap/i);
+
+  const metaRightMatch = css.match(/^\.subnav-meta-right\s*\{([^}]*)\}/m);
+  assert.ok(metaRightMatch, 'must define .subnav-meta-right');
+  assert.match(metaRightMatch[1], /flex-wrap:\s*wrap/i);
+
+  const minimalMetaRightMatch = css.match(/html\.ui-minimal\s+\.subnav-meta-right\s*\{([^}]*)\}/);
+  assert.ok(minimalMetaRightMatch, 'must define html.ui-minimal .subnav-meta-right');
+  assert.match(minimalMetaRightMatch[1], /flex-wrap:\s*wrap/i);
+});
+
+test('frontend DOM: cached sibling conversation consoles sync uiStyle and context pie via visibilitychange, storage event, and snapshot configStamp', async (t) => {
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+  const { document } = createMiniDom(html);
+  const store = new Map();
+  const winListeners = new Map();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  let serverUiStyle = 'minimal';
+  let serverConfigStamp = '100:10|100:10';
+  let prefCalls = 0;
+
+  const mockWindow = {
+    innerWidth: 1000,
+    innerHeight: 800,
+    outerWidth: 1600,
+    devicePixelRatio: 1,
+    location: { search: '' },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    },
+    sidecar: {
+      conversationId: 'conv-sibling-b',
+      async fetch(url) {
+        const u = String(url || '');
+        if (u.startsWith('/api/preferences')) {
+          prefCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                language: 'zh-CN',
+                quotaQueryEnabled: false,
+                liteMode: false,
+                antiBanLevel: 'off',
+                themeState: { uiStyle: serverUiStyle },
+                availableModels: [],
+                rulesPresets: [],
+              };
+            },
+          };
+        }
+        if (u.startsWith('/api/snapshot')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                unchanged: false,
+                etag: 'etag-1',
+                configStamp: serverConfigStamp,
+                activeConvId: 'conv-sibling-b',
+                quotaQueryEnabled: false,
+                liteMode: false,
+                contextPie: { windowCap: 512000, totalUsed: 80000, percent: 16, segments: { systemBase: 12000, rulesAddon: 500, userHistory: 2500, toolsAndOutputs: 65000 } },
+                tokenUsage: { scope: 'current', range: 'today', totalTokens: 80000, models: [] },
+                sessionsHub: { active: [], unread: [], recent: [], favorites: [], allSelectable: [] },
+                runtimeTelemetry: { latestTokPerSec: null, upstreamModelId: '', upstreamModelStatus: 'no_baseline' },
+                availableModels: [],
+              };
+            },
+          };
+        }
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      },
+      onWorkspaceChange() { return () => {}; },
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+
+  globalThis.document = document;
+  globalThis.window = mockWindow;
+
+  const { mountMonitorApp } = await import(
+    `${pathToFileURL(path.join(FRONTEND_DIR, 'app.js')).href}?siblingSync=${Date.now()}`
+  );
+  const controller = mountMonitorApp();
+  t.after(() => {
+    controller?.destroy?.();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  await controller.readyPromise;
+  const pieCard = document.getElementById('contextPieCard');
+  assert.equal(document.documentElement.classList.contains('ui-minimal'), true);
+  assert.equal(pieCard.getAttribute('data-pie-style'), 'ring');
+
+  // 1. Another conversation switches to classic UI -> returning to this cached tab fires visibilitychange -> syncs immediately
+  serverUiStyle = 'classic';
+  serverConfigStamp = '200:11|100:10';
+  document.visibilityState = 'hidden';
+  document.dispatchEvent({ type: 'visibilitychange' });
+  await new Promise((r) => setTimeout(r, 140));
+  document.visibilityState = 'visible';
+  document.dispatchEvent({ type: 'visibilitychange' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(document.documentElement.classList.contains('ui-classic'), true, 'returning tab must sync ui-classic');
+  assert.equal(pieCard.getAttribute('data-pie-style'), 'pie', 'returning tab must sync classic pie chart');
+
+  // 2. Same-origin storage event broadcasts instant switch back to minimal
+  serverUiStyle = 'minimal';
+  serverConfigStamp = '300:12|100:10';
+  for (const fn of winListeners.get('storage') || []) {
+    fn({ key: 'agy_monitor_ui_style', newValue: 'minimal' });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(document.documentElement.classList.contains('ui-minimal'), true, 'storage broadcast must sync ui-minimal instantly');
+  assert.equal(pieCard.getAttribute('data-pie-style'), 'ring', 'storage broadcast must sync ring chart');
+
+  // 3. Snapshot poll detects updated configStamp (even across separate origins) and syncs preferences automatically
+  const beforeStampCalls = prefCalls;
+  serverUiStyle = 'classic';
+  serverConfigStamp = '400:13|100:10';
+  await controller.refreshSnapshot({ force: true });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(prefCalls > beforeStampCalls, 'changed configStamp must trigger refreshPreferences');
+  assert.equal(document.documentElement.classList.contains('ui-classic'), true, 'configStamp poll must sync ui-classic');
+  assert.equal(pieCard.getAttribute('data-pie-style'), 'pie', 'configStamp poll must sync classic pie');
+});

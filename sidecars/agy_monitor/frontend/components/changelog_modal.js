@@ -13,6 +13,17 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.1",
+    date: "2026-12-11",
+    title: "修复 Issue #19（Windows 脱离 Job 延迟注入、经典旧版回弹、气泡误染与失焦省 GPU）、窄屏顶栏防溢出及跨会话界面实时同步",
+    items: [
+      "【修复 Windows 更新后原生注入不生效（Issue #19 · 脱离 Job 延迟应用）】解决 Antigravity 宿主将子进程绑定至 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象导致延迟修补进程随退出被强杀的问题；新增无窗口 WMI `Win32_Process.Create` 与计划任务 `Schedule.Service` COM 脱离 Job 启动链路（兼容系统 Node 与 Electron 回退环境变量），并生成一次性兜底脚本 `apply_pending_asar.cmd` 及跨重启失败引导。",
+      "【修复经典旧版回弹与多会话缓存侧边栏样式不同步（Issue #19 + 跨会话实时同步）】冷启动预读 `localStorage`、拦截水合前未就绪保存并在水合后触发 `onUiStyleChange`，修复选择「经典旧版」在新开/重开控制台时回弹为极简圆环的问题；新增 `configStamp`、`visibilitychange`、`focus`/`pointerenter` 与 `storage` 四通道实时联动，在任一会话切换极简/经典风格、主题或上下文新旧饼图后，已缓存的其他会话控制台切回即刻同步。",
+      "【修复非默认输入框样式误染提示窗与空白彩框（Issue #19 · 原生 HUD v2.6.5）】修正 Radix Tooltip 子代 `[role=\"tooltip\"]` 排除判定，过滤左侧栏右探气泡、无交互控件悬浮卡与空/透明定位容器，消除悬停 `/compact` 或左侧会话项时误加彩边及凭空渲染巨型空白彩框的问题，保留模型/权限面板与级联「用量」子菜单。",
+      "【修复中等分辨率顶栏图标溢出 & 宿主失焦自动暂停氛围特效降 GPU 占用】解除极简顶栏硬性不换行并新增 `≤1040px` / `≤900px` 渐进紧凑断点、自适应折行与 `ResizeObserver` 滑块对齐，彻底解决特定分辨率下 `GitHub` 与刷新按钮被挤出画面；宿主窗口失焦 `1.5s` 后自动暂停 CSS 氛围特效（内置 `iframe`/`webview` 聚焦不误停），切回即刻恢复显著降低后台 GPU 负载。",
+    ],
+  },
+  {
     version: "1.6.0",
     date: "2026-12-10",
     title: "跨设备会话导出与导入（.agysess.zip）& 修复壁纸模式下子 Agent 内置浏览器不可见",

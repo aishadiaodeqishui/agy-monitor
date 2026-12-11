@@ -1700,8 +1700,21 @@ export function createMonitorHandlers({
       sessionProgress,
     );
 
+    const readConfigStamp = async () => {
+      try {
+        const [tSt, pSt] = await Promise.all([
+          resolvedPaths?.themesFile ? fs.stat(resolvedPaths.themesFile).catch(() => null) : null,
+          resolvedPaths?.userPrefsFile ? fs.stat(resolvedPaths.userPrefsFile).catch(() => null) : null,
+        ]);
+        return `${Math.round(tSt?.mtimeMs || 0)}:${tSt?.size || 0}|${Math.round(pSt?.mtimeMs || 0)}:${pSt?.size || 0}`;
+      } catch {
+        return '';
+      }
+    };
+    const configStamp = await readConfigStamp();
+
     if (data.etag && String(data.etag) === etag) {
-      return { unchanged: true, etag };
+      return { unchanged: true, etag, configStamp };
     }
 
     const snapPrefs = await store.getPrefs().catch(() => null);
@@ -1711,6 +1724,7 @@ export function createMonitorHandlers({
     return {
       unchanged: false,
       etag,
+      configStamp,
       followLatest: !isExplicitConvId,
       activeConvId: telemetry.activeConvId,
       contextPie: telemetry.contextPie,

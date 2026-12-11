@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import nodeFs from 'node:fs';
 import nodeFsp from 'node:fs/promises';
@@ -49,7 +49,7 @@ function loadRawFs() {
 
 const { fs, fsp } = loadRawFs();
 
-export const NATIVE_HUD_VERSION = '2.6.4';
+export const NATIVE_HUD_VERSION = '2.6.5';
 export const NATIVE_HUD_HEARTBEAT_TTL_MS = 14_000;
 export const HOST_WALLPAPER_STYLE_ID = 'agy-monitor-cdp-theme';
 export const HOST_COMPOSER_STYLE_ID = 'agy-monitor-composer-style';
@@ -5322,12 +5322,78 @@ export function buildNativeHudRendererScript() {
     } catch (e) {}
   }
 
+  var EXPLICIT_COMPOSER_PANEL_SEL =
+    '[data-testid="model-selector-panel"], [data-testid="permissions-selector-panel"], [aria-label="Typeahead menu"], [role="listbox"][aria-label*="Typeahead" i], [role="listbox"][aria-label*="补全"]';
+  var INTERACTIVE_POPUP_CONTROL_SEL =
+    'button, [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="radio"], [role="checkbox"], [role="switch"], input, textarea, select, a[href], li';
+
+  function isExplicitComposerPanel(el) {
+    if (!el || el.nodeType !== 1 || !el.matches) return false;
+    return Boolean(el.matches(EXPLICIT_COMPOSER_PANEL_SEL) || el.matches('[role="listbox"], [role="menu"]'));
+  }
+
+  function hasVisiblePopupContent(el, requireSurface) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+    var dState = el.getAttribute('data-state');
+    if (dState === 'closed' || el.hasAttribute('data-closed') || el.hasAttribute('data-ending-style')) return false;
+    var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (st) {
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      if (parseFloat(st.opacity || '1') <= 0.02) return false;
+      if (st.pointerEvents === 'none') return false;
+    }
+    var txt = (el.textContent || '').trim();
+    var hasInteractive = Boolean(el.querySelector && el.querySelector(INTERACTIVE_POPUP_CONTROL_SEL));
+    if (!txt && !hasInteractive) return false;
+    if (requireSurface && st) {
+      var hasStyleMetrics = Boolean(st.backgroundColor || st.borderTopWidth || st.boxShadow);
+      if (hasStyleMetrics) {
+        var bg = String(st.backgroundColor || '');
+        var hasBg = Boolean(bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)');
+        var hasBorder =
+          parseFloat(st.borderTopWidth || '0') > 0 ||
+          parseFloat(st.borderLeftWidth || '0') > 0 ||
+          parseFloat(st.borderRightWidth || '0') > 0 ||
+          parseFloat(st.borderBottomWidth || '0') > 0;
+        var hasShadow = Boolean(st.boxShadow && st.boxShadow !== 'none');
+        var cls = typeof el.className === 'string' ? el.className : '';
+        var hasSurfaceClass = /(?:^|\\s)(?:bg-|border|rounded|shadow|surface-|popover|menu|card)/.test(cls);
+        if (!hasBg && !hasBorder && !hasShadow && !hasSurfaceClass && !isExplicitComposerPanel(el)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   function isExcludedComposerPopup(el, card, wrap) {
     if (!el || el.nodeType !== 1) return true;
     if (el === document.body || el === document.documentElement || el === card || el === wrap) return true;
     if (card && el.contains && el.contains(card)) return true;
     if (el.id === 'antigravity.agentSidePanelInputBox' || el.getAttribute('contenteditable') === 'true') return true;
-    if (el.closest && el.closest('[role="navigation"], [data-agy-management-page], #agy-monitor-native-hud, #agy-monitor-native-hud-portal, #agy-monitor-overview-card, #agy-monitor-ambient-stage, #agy-monitor-ambient-composer, #agy-monitor-ambient-pill, [role="tooltip"]')) {
+    if (el.id === 'agy-monitor-wp-backdrop' || el.hasAttribute('data-browser-hole')) return true;
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+    var dState = el.getAttribute('data-state');
+    if (dState === 'closed' || el.hasAttribute('data-closed') || el.hasAttribute('data-ending-style')) return true;
+    if (
+      el.closest &&
+      el.closest(
+        '[role="navigation"], [data-agy-management-page], #agy-monitor-native-hud, #agy-monitor-native-hud-portal, #agy-monitor-overview-card, #agy-monitor-ambient-stage, #agy-monitor-ambient-composer, #agy-monitor-ambient-pill, #agy-monitor-wp-backdrop, [role="tooltip"], [role="alertdialog"], [aria-modal="true"], [data-sonner-toast], [data-browser-hole]'
+      )
+    ) {
+      return true;
+    }
+    // Radix UI Tooltip mounts <span role="tooltip"> as a DESCENDANT inside the popper wrapper,
+    // not as an ancestor — check descendants so hover tooltips (sidebar history, /compact, etc.) never match.
+    if (
+      !isExplicitComposerPanel(el) &&
+      el.querySelector &&
+      el.querySelector('[role="tooltip"]') &&
+      !el.querySelector(
+        '[role="menuitem"], [role="option"], [role="listbox"], [role="menu"], [data-testid="model-selector-panel"], [data-testid="permissions-selector-panel"]'
+      )
+    ) {
       return true;
     }
     if (el.getAttribute('data-agy-composer-queued') === '1') return true;
@@ -5391,6 +5457,7 @@ export function buildNativeHudRendererScript() {
       var addPopup = function (el) {
         var canonical = resolveCanonicalPopup(el);
         if (isExcludedComposerPopup(canonical, card, wrap)) return;
+        if (!hasVisiblePopupContent(canonical, false)) return;
         if (matchedPopups.indexOf(canonical) < 0) matchedPopups.push(canonical);
       };
 
@@ -5424,12 +5491,16 @@ export function buildNativeHudRendererScript() {
 
       // 3. Geometric anchor check for portal-rendered Radix menus / slash-command popovers sitting right above or below composer
       var cardRect = card && card.getBoundingClientRect ? card.getBoundingClientRect() : null;
+      var navEl = document.querySelector ? document.querySelector('[role="navigation"]') : null;
+      var navRect = navEl && navEl.getBoundingClientRect ? navEl.getBoundingClientRect() : null;
       var vw = window.innerWidth || 1280;
       var vh = window.innerHeight || 900;
       if (cardRect && cardRect.width >= 120 && cardRect.height >= 24) {
         var nearComposer = function (r) {
           if (!r || r.width < 80 || r.height < 28 || r.height > vh * 0.85) return false;
-          var horizOverlap = r.right >= cardRect.left - 36 && r.left <= cardRect.right + 36;
+          // Reject popovers anchored in the left sidebar that merely protrude across the composer left edge
+          if (r.left < cardRect.left - 44 && r.right < cardRect.left + cardRect.width * 0.35) return false;
+          var horizOverlap = r.right >= cardRect.left - 24 && r.left <= cardRect.right + 36;
           if (!horizOverlap) return false;
           var aboveComposer = r.bottom >= cardRect.top - 56 && r.bottom <= cardRect.top + 48;
           var belowComposer = r.top >= cardRect.bottom - 32 && r.top <= cardRect.bottom + 40;
@@ -5442,8 +5513,22 @@ export function buildNativeHudRendererScript() {
         for (var fi = 0; fi < floatCandidates.length; fi++) {
           var fc = floatCandidates[fi];
           if (isExcludedComposerPopup(fc, card, wrap)) continue;
+          if (!hasVisiblePopupContent(fc, false)) continue;
           var fr = fc.getBoundingClientRect ? fc.getBoundingClientRect() : null;
-          if (nearComposer(fr)) addPopup(fc);
+          if (!nearComposer(fr)) continue;
+          var sideAttr =
+            fc.getAttribute('data-side') ||
+            (fc.firstElementChild && fc.firstElementChild.getAttribute
+              ? fc.firstElementChild.getAttribute('data-side')
+              : '') ||
+            '';
+          if (sideAttr === 'right' && fr.left < cardRect.left - 8) continue;
+          if (navRect && navRect.width > 40 && fr.left < navRect.right + 12 && fr.left < cardRect.left - 8) continue;
+          if (!isExplicitComposerPanel(fc)) {
+            // Non-menu generic Radix popper wrappers must contain interactive menu controls (blocks hovercards/tooltips)
+            if (!fc.querySelector || !fc.querySelector(INTERACTIVE_POPUP_CONTROL_SEL)) continue;
+          }
+          addPopup(fc);
         }
 
         // Also catch non-ARIA positioned slash/mention overlay divs anchored immediately above the composer card
@@ -5527,7 +5612,7 @@ export function buildNativeHudRendererScript() {
         };
 
         var cascadeCandidates = document.querySelectorAll(
-          '[role="listbox"], [role="menu"], [role="dialog"]:not([aria-modal="true"]), [data-radix-popper-content-wrapper] > *, [data-floating-ui-portal] > *, [data-base-ui-portal] > *, [data-side], [data-state="open"], body > div, #root > div'
+          '[role="listbox"], [role="menu"], [role="dialog"]:not([aria-modal="true"]), [data-radix-popper-content-wrapper] > *, [data-floating-ui-portal] > *, [data-base-ui-portal] > *, [data-side], [data-state="open"]'
         );
         for (var pass = 0; pass < 2; pass++) {
           var prevLen = matchedPopups.length;
@@ -5540,10 +5625,13 @@ export function buildNativeHudRendererScript() {
 
           var tryAttachCandidate = function (rawCand, allowChildFlyout) {
             if (!rawCand || rawCand.nodeType !== 1 || rawCand.id === 'root' || rawCand.id === 'app') return;
+            if (rawCand.hasAttribute && rawCand.hasAttribute('data-radix-popper-content-wrapper')) return;
             if (rawCand.closest && rawCand.closest('[role="alertdialog"], [aria-modal="true"], [data-sonner-toast]')) return;
             if (rawCand.querySelector && rawCand.querySelector('iframe, webview, #root, [role="navigation"]')) return;
             var cand = allowChildFlyout ? rawCand : unwrapPortalSurface(rawCand);
             if (isExcludedComposerPopup(cand, card, wrap)) return;
+            // Reject invisible/empty/transparent placeholder positioning divs so composer styles never materialize empty frames
+            if (!hasVisiblePopupContent(cand, true)) return;
             if (matchedPopups.indexOf(cand) >= 0) return;
             var cr2 = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
             if (!cr2 || cr2.width < 80 || cr2.width > Math.min(580, vw * 0.68) || cr2.height < 28 || cr2.height > vh * 0.88) return;
@@ -7369,10 +7457,11 @@ function resolveBackupPaths(paths) {
 }
 
 function resolvePendingAsarPaths(paths) {
-  if (!paths?.pluginDataDir) return { jobPath: '', pidFile: '' };
+  if (!paths?.pluginDataDir) return { jobPath: '', pidFile: '', helperScriptPath: '' };
   return {
     jobPath: path.join(paths.pluginDataDir, 'pending_asar_job.json'),
     pidFile: path.join(paths.pluginDataDir, 'pending_asar_worker.pid'),
+    helperScriptPath: path.join(paths.pluginDataDir, 'apply_pending_asar.cmd'),
   };
 }
 
@@ -7381,21 +7470,41 @@ function resolveDetachedNodeRuntime() {
   const baseName = path.basename(curExec).toLowerCase();
   const isElectronHost = Boolean(process.versions?.electron) || !baseName.startsWith('node');
   if (!isElectronHost) {
-    return { execPath: curExec, env: { ...process.env } };
+    return { execPath: curExec, env: { ...process.env }, isElectronFallback: false };
   }
   if (process.platform === 'win32') {
-    const candidates = [
-      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'),
-      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'nodejs', 'node.exe'),
+    const candidates = [];
+    const seen = new Set();
+    const pushCandidate = (p) => {
+      if (!p || typeof p !== 'string') return;
+      const resolved = path.resolve(p);
+      const key = resolved.toLowerCase();
+      if (seen.has(key) || key.includes('antigravity')) return;
+      seen.add(key);
+      candidates.push(resolved);
+    };
+    const rawPath = String(process.env.PATH || process.env.Path || '');
+    for (const seg of rawPath.split(';')) {
+      const cleaned = seg.trim().replace(/^"+|"+$/g, '');
+      if (cleaned) pushCandidate(path.join(cleaned, 'node.exe'));
+    }
+    if (process.env.NVM_SYMLINK) pushCandidate(path.join(process.env.NVM_SYMLINK, 'node.exe'));
+    if (process.env.VOLTA_HOME) pushCandidate(path.join(process.env.VOLTA_HOME, 'bin', 'node.exe'));
+    if (process.env.FNM_MULTISHELL_PATH) pushCandidate(path.join(process.env.FNM_MULTISHELL_PATH, 'node.exe'));
+    if (process.env.USERPROFILE) pushCandidate(path.join(process.env.USERPROFILE, 'scoop', 'shims', 'node.exe'));
+    pushCandidate(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'));
+    pushCandidate(path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'nodejs', 'node.exe'));
+    pushCandidate(
       path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'nodejs', 'node.exe'),
-    ];
+    );
+
     for (const c of candidates) {
       try {
         if (fs.existsSync(c)) {
           const cleanEnv = { ...process.env };
           delete cleanEnv.ELECTRON_RUN_AS_NODE;
           delete cleanEnv.ELECTRON_NO_ASAR;
-          return { execPath: c, env: cleanEnv };
+          return { execPath: c, env: cleanEnv, isElectronFallback: false };
         }
       } catch {
         // ignore
@@ -7405,7 +7514,196 @@ function resolveDetachedNodeRuntime() {
   return {
     execPath: curExec,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ASAR: '1' },
+    isElectronFallback: true,
   };
+}
+
+function quoteWinArg(arg) {
+  const s = String(arg ?? '');
+  if (s.length > 0 && !/[\s"&|<>^()]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+function escapePsSingleQuoted(str) {
+  return String(str ?? '').replace(/'/g, "''");
+}
+
+/**
+ * Builds a self-contained PowerShell script that launches the deferred ASAR worker
+ * OUTSIDE Antigravity's Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`),
+ * trying WMI `Win32_Process.Create` first and falling back to COM `Schedule.Service`.
+ */
+export function buildWindowsOutOfJobPsScript(
+  execPath,
+  args = [],
+  { cwd = os.tmpdir(), isElectronFallback = false } = {},
+) {
+  const argsJoined = args.map(quoteWinArg).join(' ');
+  const fullCmdLine = `${quoteWinArg(execPath)}${argsJoined ? ` ${argsJoined}` : ''}`;
+  const psExec = escapePsSingleQuoted(execPath);
+  const psArgs = escapePsSingleQuoted(argsJoined);
+  const psCmdLine = escapePsSingleQuoted(fullCmdLine);
+  const psCwd = escapePsSingleQuoted(cwd || os.tmpdir());
+  const psElectronFlag = isElectronFallback ? '$true' : '$false';
+
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$execPath = '${psExec}'`,
+    `$argStr = '${psArgs}'`,
+    `$cmdLine = '${psCmdLine}'`,
+    `$workDir = '${psCwd}'`,
+    `$needElectronEnv = ${psElectronFlag}`,
+    '$envArray = $null',
+    'if ($needElectronEnv) {',
+    '  $envList = New-Object System.Collections.Generic.List[string]',
+    '  $curEnv = [System.Environment]::GetEnvironmentVariables()',
+    '  foreach ($k in $curEnv.Keys) {',
+    "    if ($k -ine 'ELECTRON_RUN_AS_NODE' -and $k -ine 'ELECTRON_NO_ASAR') {",
+    '      $envList.Add(("{0}={1}" -f $k, $curEnv[$k]))',
+    '    }',
+    '  }',
+    "  $envList.Add('ELECTRON_RUN_AS_NODE=1')",
+    "  $envList.Add('ELECTRON_NO_ASAR=1')",
+    '  $envArray = [string[]]$envList.ToArray()',
+    '}',
+    'try {',
+    '  $startupProps = @{ ShowWindow = [uint16]0 }',
+    '  if ($null -ne $envArray) { $startupProps.EnvironmentVariables = $envArray }',
+    '  $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property $startupProps -ClientOnly',
+    '  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{',
+    '    CommandLine = $cmdLine',
+    '    CurrentDirectory = $workDir',
+    '    ProcessStartupInformation = $startup',
+    '  }',
+    '  if ($res -and [int]$res.ReturnValue -eq 0 -and [int]$res.ProcessId -gt 0) {',
+    '    Write-Output ("AGY_DETACH_OK:wmi:" + [int]$res.ProcessId)',
+    '    exit 0',
+    '  }',
+    '} catch {}',
+    'try {',
+    "  $startupClass = [wmiclass]'Win32_ProcessStartup'",
+    '  $startupInst = $startupClass.CreateInstance()',
+    '  $startupInst.ShowWindow = 0',
+    '  if ($null -ne $envArray) { $startupInst.EnvironmentVariables = $envArray }',
+    "  $procClass = [wmiclass]'Win32_Process'",
+    '  $res2 = $procClass.Create($cmdLine, $workDir, $startupInst)',
+    '  if ($res2 -and [int]$res2.ReturnValue -eq 0 -and [int]$res2.ProcessId -gt 0) {',
+    '    Write-Output ("AGY_DETACH_OK:wmi:" + [int]$res2.ProcessId)',
+    '    exit 0',
+    '  }',
+    '} catch {}',
+    'try {',
+    '  $svc = New-Object -ComObject Schedule.Service',
+    '  $svc.Connect()',
+    "  $folder = $svc.GetFolder('\\')",
+    '  $td = $svc.NewTask(0)',
+    "  $td.RegistrationInfo.Description = 'AGY Monitor deferred ASAR apply worker'",
+    '  $td.Settings.Enabled = $true',
+    '  $td.Settings.Hidden = $true',
+    '  $td.Settings.DisallowStartIfOnBatteries = $false',
+    '  $td.Settings.StopIfGoingOnBatteries = $false',
+    '  $td.Settings.AllowDemandStart = $true',
+    '  $act = $td.Actions.Create(0)',
+    '  if ($needElectronEnv) {',
+    "    $act.Path = 'cmd.exe'",
+    '    $act.Arguments = "/d /c ""set ELECTRON_RUN_AS_NODE=1&&set ELECTRON_NO_ASAR=1&&" + $cmdLine + """"',
+    '  } else {',
+    '    $act.Path = $execPath',
+    '    $act.Arguments = $argStr',
+    '  }',
+    '  $act.WorkingDirectory = $workDir',
+    "  $taskName = 'AgyMonitorAsarApply_' + [Guid]::NewGuid().ToString('N').Substring(0, 10)",
+    '  $reg = $folder.RegisterTaskDefinition($taskName, $td, 6, $null, $null, 3)',
+    '  $null = $reg.Run($null)',
+    '  Start-Sleep -Milliseconds 180',
+    '  try { $folder.DeleteTask($taskName, 0) } catch {}',
+    "  Write-Output 'AGY_DETACH_OK:task_scheduler:0'",
+    '  exit 0',
+    '} catch {}',
+    "Write-Output 'AGY_DETACH_FAIL'",
+    'exit 1',
+  ].join('\n');
+}
+
+function resolveWindowsPowerShellPath() {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  const full = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    if (fs.existsSync(full)) return full;
+  } catch {
+    // fallback to PATH
+  }
+  return 'powershell.exe';
+}
+
+function spawnWindowsDetachedOutOfJobSync(execPath, args, { cwd = os.tmpdir(), isElectronFallback = false } = {}) {
+  try {
+    const psScript = buildWindowsOutOfJobPsScript(execPath, args, { cwd, isElectronFallback });
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const psExe = resolveWindowsPowerShellPath();
+    const res = spawnSync(
+      psExe,
+      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      {
+        cwd: cwd || os.tmpdir(),
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: 8000,
+      },
+    );
+    const out = String(res?.stdout || '');
+    const m = out.match(/AGY_DETACH_OK:(wmi|task_scheduler):(\d+)/);
+    if (m) {
+      return {
+        ok: true,
+        method: m[1],
+        pid: Number(m[2]) || 0,
+        detachedFromJob: true,
+      };
+    }
+    return {
+      ok: false,
+      method: '',
+      pid: 0,
+      detachedFromJob: false,
+      error: String(res?.stderr || res?.error?.message || out || 'detach_failed').trim(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      method: '',
+      pid: 0,
+      detachedFromJob: false,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+function writeManualPendingAsarScriptSync(helperScriptPath, jobPath, runtime) {
+  if (process.platform !== 'win32' || !helperScriptPath || !jobPath || !runtime?.execPath) return '';
+  try {
+    const envLines = runtime.isElectronFallback
+      ? ['set "ELECTRON_RUN_AS_NODE=1"', 'set "ELECTRON_NO_ASAR=1"']
+      : [];
+    const lines = [
+      '@echo off',
+      'chcp 65001 >nul',
+      'echo [AGY Monitor] 正在等待 Antigravity 完全退出并应用 app.asar 补丁...',
+      'echo 如 Antigravity 仍在运行，请先彻底关闭所有 Antigravity 窗口。',
+      ...envLines,
+      `"${runtime.execPath}" "${ASAR_APPLY_WORKER_PATH}" --job "${jobPath}" --watch-pid 0`,
+      'if %ERRORLEVEL% EQU 0 (',
+      '  echo [AGY Monitor] 补丁落盘完成！现在可以重新启动 Antigravity。',
+      ') else (',
+      '  echo [AGY Monitor] 落盘未完成，请确认 Antigravity 已完全退出后重试。',
+      ')',
+      'pause',
+    ];
+    fs.writeFileSync(helperScriptPath, `${lines.join('\r\n')}\r\n`, 'utf8');
+    return helperScriptPath;
+  } catch {
+    return '';
+  }
 }
 
 function samePathLoose(a, b) {
@@ -7443,14 +7741,26 @@ export function readPendingAsarApply(paths = {}, targetPath = '', targetStat = n
     } catch {
       workerPid = 0;
     }
+    const helperScriptPath =
+      typeof job.helperScriptPath === 'string' && job.helperScriptPath && fs.existsSync(job.helperScriptPath)
+        ? job.helperScriptPath
+        : '';
+    const restartMissCount = Number(job.restartMissCount) || 0;
+    const detachedFromJob = typeof job.detachedFromJob === 'boolean' ? job.detachedFromJob : null;
     return {
       action: job.action || 'install',
       appVersion: job.appVersion || '',
       installedVersion: job.installedVersion || '',
       stagedPath: job.stagedPath,
       createdAtMs: Number(job.createdAtMs) || 0,
+      firstCreatedAtMs: Number(job.firstCreatedAtMs) || Number(job.createdAtMs) || 0,
       workerPid,
       workerAlive: isPidAlive(workerPid),
+      spawnMethod: typeof job.spawnMethod === 'string' ? job.spawnMethod : '',
+      detachedFromJob,
+      restartMissCount,
+      helperScriptPath,
+      needsManualApply: Boolean(restartMissCount >= 1 || detachedFromJob === false),
     };
   } catch {
     return null;
@@ -7458,10 +7768,17 @@ export function readPendingAsarApply(paths = {}, targetPath = '', targetStat = n
 }
 
 function clearPendingAsarApplySync(paths = {}, targetPath = '') {
-  const { jobPath } = resolvePendingAsarPaths(paths);
+  const { jobPath, helperScriptPath } = resolvePendingAsarPaths(paths);
   if (jobPath) {
     try {
       fs.rmSync(jobPath, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+  if (helperScriptPath) {
+    try {
+      fs.rmSync(helperScriptPath, { force: true });
     } catch {
       // ignore
     }
@@ -7486,7 +7803,7 @@ export function scheduleDeferredAsarApplySync(
     watchPid = undefined,
   } = {},
 ) {
-  const { jobPath, pidFile } = resolvePendingAsarPaths(paths);
+  const { jobPath, pidFile, helperScriptPath } = resolvePendingAsarPaths(paths);
   if (!jobPath || !targetPath || !Buffer.isBuffer(dataBuf) || dataBuf.length === 0) {
     return { ok: false, error: '延迟落盘参数不完整' };
   }
@@ -7525,65 +7842,147 @@ export function scheduleDeferredAsarApplySync(
       // ignore
     }
 
+    // Detect if a previous pending job for the exact same unpatched app.asar survived across a restart
+    let prevJob = null;
+    try {
+      if (fs.existsSync(jobPath)) {
+        prevJob = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
+      }
+    } catch {
+      prevJob = null;
+    }
+    const sameUnconsumedTarget = Boolean(
+      prevJob &&
+        samePathLoose(prevJob.targetPath, targetPath) &&
+        prevJob.action === action &&
+        Number(prevJob.expectedTargetSize) === expectedTargetSize &&
+        Math.abs(Number(prevJob.expectedTargetMtimeMs || 0) - expectedTargetMtimeMs) <= 2000,
+    );
+    const crossedRestart = Boolean(
+      sameUnconsumedTarget && Number(prevJob.creatorPid) > 0 && Number(prevJob.creatorPid) !== process.pid,
+    );
+    const restartMissCount = sameUnconsumedTarget
+      ? (Number(prevJob.restartMissCount) || 0) + (crossedRestart ? 1 : 0)
+      : 0;
+    const firstCreatedAtMs = sameUnconsumedTarget
+      ? Number(prevJob.firstCreatedAtMs) || Number(prevJob.createdAtMs) || Date.now()
+      : Date.now();
+
+    const runtime = resolveDetachedNodeRuntime();
+    const writtenHelperPath =
+      process.platform === 'win32' ? writeManualPendingAsarScriptSync(helperScriptPath, jobPath, runtime) : '';
+
     const pendingSha256 = crypto.createHash('sha256').update(dataBuf).digest('hex');
-    const jobObj = {
-      version: 1,
-      action,
-      targetPath,
-      stagedPath,
-      pidFile,
-      watchPid: effectiveWatchPid,
-      pendingSha256,
-      pendingSize: dataBuf.length,
-      expectedTargetSize,
-      expectedTargetMtimeMs,
-      appVersion,
-      installedVersion,
-      createdAtMs: Date.now(),
-      ttlMs: 24 * 60 * 60 * 1000,
+    const writeJobFile = (extra = {}) => {
+      const jobObj = {
+        version: 1,
+        action,
+        targetPath,
+        stagedPath,
+        pidFile,
+        helperScriptPath: writtenHelperPath || '',
+        watchPid: effectiveWatchPid,
+        creatorPid: process.pid,
+        pendingSha256,
+        pendingSize: dataBuf.length,
+        expectedTargetSize,
+        expectedTargetMtimeMs,
+        appVersion,
+        installedVersion,
+        createdAtMs: Date.now(),
+        firstCreatedAtMs,
+        restartMissCount,
+        ttlMs: 24 * 60 * 60 * 1000,
+        ...extra,
+      };
+      const jobTmp = `${jobPath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(jobTmp, JSON.stringify(jobObj, null, 2), 'utf8');
+      fs.renameSync(jobTmp, jobPath);
     };
-    const jobTmp = `${jobPath}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(jobTmp, JSON.stringify(jobObj, null, 2), 'utf8');
-    fs.renameSync(jobTmp, jobPath);
 
     let workerPid = 0;
+    let spawnMethod = '';
+    let detachedFromJob = process.platform !== 'win32' ? true : null;
     try {
       if (fs.existsSync(pidFile)) {
         const existingPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
         if (isPidAlive(existingPid)) {
-          workerPid = existingPid;
+          // Only reuse existing worker if it already broke out of the host Job Object on Windows
+          if (process.platform !== 'win32' || prevJob?.detachedFromJob === true) {
+            workerPid = existingPid;
+            spawnMethod = typeof prevJob?.spawnMethod === 'string' ? prevJob.spawnMethod : 'existing';
+            detachedFromJob = process.platform !== 'win32' ? true : Boolean(prevJob?.detachedFromJob);
+          }
         }
       }
     } catch {
       workerPid = 0;
     }
 
+    // Write job file first so the newly spawned worker can read it immediately on startup
+    writeJobFile({ spawnMethod, detachedFromJob });
+
     const skipSpawn =
       paths?.disableDeferredWorker === true || process.env.AGY_MONITOR_DISABLE_DEFERRED_WORKER === '1';
     if (!workerPid && !skipSpawn && fs.existsSync(ASAR_APPLY_WORKER_PATH)) {
-      const runtime = resolveDetachedNodeRuntime();
       const workerArgs = [ASAR_APPLY_WORKER_PATH, '--job', jobPath];
       if (effectiveWatchPid > 0) {
         workerArgs.push('--watch-pid', String(effectiveWatchPid));
       }
-      const child = spawn(runtime.execPath, workerArgs, {
-        cwd: os.tmpdir(),
-        detached: true,
-        windowsHide: true,
-        stdio: 'ignore',
-        env: runtime.env,
-      });
-      if (child && child.pid) {
-        workerPid = child.pid;
-        try {
-          fs.writeFileSync(pidFile, String(workerPid), 'utf8');
-        } catch {
-          // ignore
+      let spawnedOutOfJob = false;
+      if (process.platform === 'win32') {
+        const winLauncher =
+          typeof paths?._spawnWinDetached === 'function' ? paths._spawnWinDetached : spawnWindowsDetachedOutOfJobSync;
+        const winRes = winLauncher(runtime.execPath, workerArgs, {
+          cwd: os.tmpdir(),
+          isElectronFallback: Boolean(runtime.isElectronFallback),
+        });
+        if (winRes?.ok) {
+          spawnedOutOfJob = true;
+          spawnMethod = winRes.method || 'wmi';
+          detachedFromJob = winRes.detachedFromJob !== false;
+          if (winRes.pid > 0) {
+            workerPid = winRes.pid;
+            try {
+              fs.writeFileSync(pidFile, String(workerPid), 'utf8');
+            } catch {
+              // ignore
+            }
+          } else {
+            // Task Scheduler worker writes its own PID to pidFile on startup
+            try {
+              if (fs.existsSync(pidFile)) {
+                workerPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) || 0;
+              }
+            } catch {
+              workerPid = 0;
+            }
+          }
         }
       }
-      if (child && typeof child.unref === 'function') {
-        child.unref();
+      if (!spawnedOutOfJob) {
+        const child = spawn(runtime.execPath, workerArgs, {
+          cwd: os.tmpdir(),
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          env: runtime.env,
+        });
+        spawnMethod = 'direct_spawn';
+        detachedFromJob = process.platform !== 'win32';
+        if (child && child.pid) {
+          workerPid = child.pid;
+          try {
+            fs.writeFileSync(pidFile, String(workerPid), 'utf8');
+          } catch {
+            // ignore
+          }
+        }
+        if (child && typeof child.unref === 'function') {
+          child.unref();
+        }
       }
+      writeJobFile({ spawnMethod, detachedFromJob });
     }
 
     return {
@@ -7592,7 +7991,11 @@ export function scheduleDeferredAsarApplySync(
       stagedPath,
       jobPath,
       workerPid,
-      workerAlive: workerPid > 0 ? isPidAlive(workerPid) : false,
+      workerAlive: workerPid > 0 ? isPidAlive(workerPid) : Boolean(spawnMethod === 'task_scheduler'),
+      spawnMethod,
+      detachedFromJob,
+      restartMissCount,
+      helperScriptPath: writtenHelperPath,
     };
   } catch (err) {
     try {
@@ -7885,6 +8288,7 @@ export async function installNativeHud(paths = {}, { force = false, liteMode, th
     !force &&
     before.pendingApply?.action === 'install' &&
     before.pendingApply.workerAlive &&
+    before.pendingApply.detachedFromJob !== false &&
     before.pendingApply.appVersion === before.appVersion &&
     before.pendingApply.installedVersion === NATIVE_HUD_VERSION
   ) {

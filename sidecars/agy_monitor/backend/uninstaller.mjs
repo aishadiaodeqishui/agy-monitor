@@ -329,7 +329,7 @@ function buildDetachedCleanupHelperSource({
     `import { fileURLToPath } from 'node:url';`,
     `const CFG = ${cfg};`,
     `const SELF = fileURLToPath(import.meta.url);`,
-    `const KEEP_PENDING = new Set(['pending_asar_job.json', 'pending_asar_worker.pid', 'backups']);`,
+    `const KEEP_PENDING = new Set(['pending_asar_job.json', 'pending_asar_worker.pid', 'apply_pending_asar.cmd', 'backups']);`,
     `const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`,
     `function isAlive(pid) {`,
     `  if (!Number.isInteger(pid) || pid <= 0) return false;`,
@@ -607,7 +607,7 @@ export async function repairAndUninstallPlugin({
           }
           if (pluginDataDir && fs.existsSync(pluginDataDir)) {
             const keepSet = asarPendingRestart
-              ? new Set(['pending_asar_job.json', 'pending_asar_worker.pid', 'backups'])
+              ? new Set(['pending_asar_job.json', 'pending_asar_worker.pid', 'apply_pending_asar.cmd', 'backups'])
               : new Set();
             if (purgeDirPreservingFilesSync(pluginDataDir, keepSet)) {
               purgedData = true;

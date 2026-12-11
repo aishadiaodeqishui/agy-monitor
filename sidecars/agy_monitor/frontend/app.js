@@ -149,6 +149,15 @@ function initSubnavTabs(cleanups, onTabChange) {
     registerSubnavTab(key, btn, panel, null);
   });
 
+  const tabsGroupEl = document.querySelector(".monitor-subnav .subnav-tabs-group");
+  if (tabsGroupEl && typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => {
+      syncGlider();
+    });
+    ro.observe(tabsGroupEl);
+    cleanups.push(() => ro.disconnect());
+  }
+
   if (typeof requestAnimationFrame === "function") {
     requestAnimationFrame(syncGlider);
   } else {
@@ -188,6 +197,9 @@ export function mountMonitorApp() {
   let pollTimer = null;
   let snapshotInFlight = false;
   let pendingForcedRefresh = false;
+  let prefsRefreshInFlight = false;
+  let lastPrefsRefreshAt = 0;
+  let lastConfigStamp = "";
   let lastSyncedHostConvId = "";
   let destroyed = false;
   const cleanups = [];
@@ -649,6 +661,8 @@ export function mountMonitorApp() {
   }
 
   async function refreshPreferences() {
+    if (destroyed) return null;
+    prefsRefreshInFlight = true;
     try {
       const prefs = await fetchJson("/api/preferences");
       if (destroyed) return null;
@@ -710,7 +724,16 @@ export function mountMonitorApp() {
       return prefs;
     } catch {
       return null;
+    } finally {
+      prefsRefreshInFlight = false;
+      lastPrefsRefreshAt = Date.now();
     }
+  }
+
+  function syncPreferencesThrottled({ minIntervalMs = 400, force = false } = {}) {
+    if (destroyed || prefsRefreshInFlight) return;
+    if (!force && Date.now() - lastPrefsRefreshAt < minIntervalMs) return;
+    void refreshPreferences();
   }
 
   async function refreshSnapshot({ force = false, syncHud = false } = {}) {
@@ -762,6 +785,13 @@ export function mountMonitorApp() {
       if (destroyed) return;
       // Discard stale poll response when user already changed scope/range/session while request was in flight
       if (pendingForcedRefresh) return;
+
+      if (typeof data?.configStamp === "string" && data.configStamp) {
+        if (lastConfigStamp && data.configStamp !== lastConfigStamp) {
+          syncPreferencesThrottled({ force: true });
+        }
+        lastConfigStamp = data.configStamp;
+      }
 
       if (data && !data.unchanged) {
         const nextConvId = String(
@@ -1078,8 +1108,8 @@ export function mountMonitorApp() {
         state.preferences.themeState = themePayload;
       }
     },
-    onUiStyleChange: () => {
-      components.contextPie?.syncUiStyle?.();
+    onUiStyleChange: (_nextStyle, meta = {}) => {
+      components.contextPie?.syncUiStyle?.({ clearExplicit: Boolean(meta?.isUserSwitch) });
       if (state.snapshot?.tokenUsage) {
         components.tokenUsage?.update?.(state.snapshot.tokenUsage);
       }
@@ -1624,6 +1654,7 @@ export function mountMonitorApp() {
       releaseAutoSwitchLock();
       state.etag = "";
       sendConsoleViewport({ force: true });
+      syncPreferencesThrottled({ minIntervalMs: 120 });
       refreshSnapshot({ force: false, syncHud: true });
       if (state.quotaQueryEnabled) {
         components.quotaCards?.refresh?.({ force: false });
@@ -1643,10 +1674,29 @@ export function mountMonitorApp() {
       if (isPanelVisible()) {
         state.etag = "";
         sendConsoleViewport({ force: false });
+        syncPreferencesThrottled({ minIntervalMs: 400 });
         refreshSnapshot({ force: false, syncHud: true });
         if (state.quotaQueryEnabled) {
           components.quotaCards?.refresh?.({ force: false });
         }
+      }
+    };
+    const onStorageSync = (ev) => {
+      if (destroyed) return;
+      const key = ev?.key;
+      if (key === "agy_monitor_ui_style") {
+        const nextStyle = ev?.newValue === "classic" || ev?.newValue === "minimal" ? ev.newValue : "";
+        if (nextStyle) {
+          components.themeStudio?.applyThemeState?.({
+            ...(state.preferences?.themeState || {}),
+            uiStyle: nextStyle,
+          });
+        }
+        syncPreferencesThrottled({ force: true });
+      } else if (key === "agy_context_pie_style") {
+        components.contextPie?.syncUiStyle?.();
+      } else if (key === "agy_monitor_theme_sync_ts" || key === null) {
+        syncPreferencesThrottled({ force: true });
       }
     };
     const onWindowResize = () => {
@@ -1658,11 +1708,13 @@ export function mountMonitorApp() {
     };
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("storage", onStorageSync);
     window.addEventListener("resize", onWindowResize, { passive: true });
     window.addEventListener("pagehide", onWindowHide);
     window.addEventListener("beforeunload", onWindowHide);
     cleanups.push(() => window.removeEventListener("blur", onWindowBlur));
     cleanups.push(() => window.removeEventListener("focus", onWindowFocus));
+    cleanups.push(() => window.removeEventListener("storage", onStorageSync));
     cleanups.push(() => window.removeEventListener("resize", onWindowResize));
     cleanups.push(() => window.removeEventListener("pagehide", onWindowHide));
     cleanups.push(() => window.removeEventListener("beforeunload", onWindowHide));
@@ -1682,6 +1734,7 @@ export function mountMonitorApp() {
       const now = Date.now();
       if (now - lastHoverSyncAt < 800) return;
       lastHoverSyncAt = now;
+      syncPreferencesThrottled({ minIntervalMs: 1000 });
       refreshSnapshot({ force: false, syncHud: true });
     };
     auxPaneShell.addEventListener("pointerenter", onPaneEnter);

@@ -210,7 +210,7 @@ test('embedded ambient engine & HUD renderer/main hook scripts are zero-rAF, zer
   assert.match(mainHookSrc, /ambientEffect/);
   assert.match(mainHookSrc, /ambientScopeHostWindow/);
   assert.match(mainHookSrc, /lastValidThemes/);
-  assert.equal(NATIVE_HUD_VERSION, '2.6.4');
+  assert.equal(NATIVE_HUD_VERSION, '2.6.5');
 });
 
 test('storage persists ambient scopes and CDP mount payload forwards them', async (t) => {
@@ -288,5 +288,131 @@ test('drawComposerAmbientDecor and renderAmbientPreviewCanvas execute cleanly fo
         `${id} composer decor must render visible strokes or fills`,
       );
     }
+  }
+});
+
+test('ambient controller (Issue #19): host mode pauses CSS animations on window blur and resumes on focus/pointerenter while staying active when focus moves into embedded iframe', async () => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const winListeners = new Map();
+  const docListeners = new Map();
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      toggle(cls, force) {
+        if (force === undefined) {
+          if (set.has(cls)) { set.delete(cls); return false; }
+          set.add(cls); return true;
+        }
+        if (force) set.add(cls); else set.delete(cls);
+        return Boolean(force);
+      },
+      contains(cls) { return set.has(cls); },
+    };
+  };
+
+  let createdStageWrap = null;
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      className: '',
+      classList: makeClassList(),
+      style: { cssText: '', display: '' },
+      children: [],
+      parentNode: null,
+      isConnected: true,
+      setAttribute() {},
+      appendChild(ch) {
+        ch.parentNode = this;
+        this.children.push(ch);
+        if (ch.className === 'stage') createdStageWrap = ch;
+        return ch;
+      },
+      removeChild(ch) {
+        const idx = this.children.indexOf(ch);
+        if (idx >= 0) this.children.splice(idx, 1);
+        ch.parentNode = null;
+      },
+      attachShadow() {
+        const sr = makeNode('shadow-root');
+        this.shadowRoot = sr;
+        return sr;
+      },
+      querySelector() { return null; },
+    };
+    return node;
+  };
+
+  const docEl = makeNode('html');
+  let focused = true;
+  let activeEl = makeNode('div');
+
+  globalThis.document = {
+    hidden: false,
+    documentElement: docEl,
+    body: makeNode('body'),
+    get activeElement() { return activeEl; },
+    hasFocus: () => focused,
+    createElement: (tag) => makeNode(tag),
+    getElementById: () => null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+
+  try {
+    const ctrl = createAmbientController({ mode: 'host', blurDebounceMs: 30 });
+    ctrl.update({
+      ambientEffect: 'meteor',
+      ambientScopeHostWindow: true,
+      ambientScopeComposer: false,
+      ambientScopeConsole: false,
+      ambientScopeFullscreen: false,
+    });
+    assert.ok(createdStageWrap, 'host stage wrap must mount');
+    assert.equal(createdStageWrap.classList.contains('is-paused'), false);
+    assert.ok(winListeners.get('blur')?.size > 0, 'host mode must subscribe to window blur');
+
+    // Focusing embedded iframe/webview (e.g. AGY Console sidecar) must NOT pause host ambient
+    activeEl = makeNode('iframe');
+    focused = false;
+    for (const fn of winListeners.get('blur') || []) fn();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(createdStageWrap.classList.contains('is-paused'), false, 'iframe focus must not pause ambient');
+
+    // Leaving the app window completely pauses animations after debounce
+    activeEl = makeNode('body');
+    focused = false;
+    for (const fn of winListeners.get('blur') || []) fn();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(createdStageWrap.classList.contains('is-paused'), true, 'background window blur must pause CSS ambient animations');
+
+    // Returning focus or pointer resumes immediately
+    focused = true;
+    for (const fn of winListeners.get('focus') || []) fn();
+    assert.equal(createdStageWrap.classList.contains('is-paused'), false, 'window focus must immediately resume animations');
+
+    ctrl.dispose();
+    assert.equal(winListeners.get('blur')?.size || 0, 0, 'dispose must remove blur listener');
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
   }
 });

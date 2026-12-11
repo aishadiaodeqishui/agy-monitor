@@ -850,9 +850,33 @@ export function createContextPie({ apiFetch, t, onWindowCapChange, onToast } = {
         showSliceHover(hoveredSliceId);
       }
     },
-    syncUiStyle() {
-      if (!explicitPieStyle) {
-        applyPieStyle(resolveDefaultPieStyle(), { persist: false });
+    syncUiStyle(options = {}) {
+      const clearExplicit = Boolean(options?.clearExplicit || options?.forceFollowGlobal);
+      if (clearExplicit) {
+        if (explicitPieStyle) {
+          explicitPieStyle = null;
+        }
+        try {
+          window?.localStorage?.removeItem?.(PIE_STYLE_STORAGE_KEY);
+        } catch {
+          // Ignore storage restrictions
+        }
+      } else {
+        // Re-sync explicitPieStyle from localStorage so sibling conversation tabs mirror manual toggles/resets
+        try {
+          const saved =
+            typeof window !== "undefined" ? window.localStorage?.getItem?.(PIE_STYLE_STORAGE_KEY) : null;
+          explicitPieStyle = saved === "pie" || saved === "ring" ? saved : null;
+        } catch {
+          // Keep current in-memory value when storage is unavailable
+        }
+      }
+      const nextStyle = explicitPieStyle || resolveDefaultPieStyle();
+      const changed = nextStyle !== pieStyle;
+      applyPieStyle(nextStyle, { persist: false });
+      if (changed) {
+        clearSliceHover();
+        animatePieRefresh();
       }
     },
     getPieStyle() {
