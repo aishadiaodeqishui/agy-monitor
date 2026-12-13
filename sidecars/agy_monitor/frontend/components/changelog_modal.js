@@ -13,6 +13,16 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.2",
+    date: "2026-12-13",
+    title: "「SSD 护盘防写爆」四层纵深防护（拦截行数管道/超长单行、16MB 顺序日志上限、实时写爆预警与旧日志一键清理）",
+    items: [
+      "【封堵行数管道绕过与扩大源头拦截（`output_slim_hook.mjs`）】针对 Antigravity 后台任务日志 `LogProgress` 每秒全量覆盖重写引发的平方级 SSD 写放大漏洞，不再因 `| head -n`、`| tail -n`、`Select-Object -First/-Last` 等仅限行数不限字节数的管道跳过保护（仅放行明确字节上限 `head -c` / `tail -c` 与纯计数 `wc` / `Measure-Object`），并扩大覆盖至 `python` / `cat` / `Get-Content` / `findstr` / `curl` / `awk` / `sed` / `fd` / `tree` 等易爆输出命令。",
+      "【16MB 顺序落盘硬上限、超长单行截断与规则护栏（`output_slim_runner.mjs` + `boost_tools.mjs`）】命令运行期间改用顺序流落盘并在单次写入达 `16 MB` 时自动停写仅计数，采用头 `1 MB` + 滚动尾 `1 MB` 有界缓冲并对 `>4000` 字符超长单行先截断再匹配防卡顿与写爆，同步修复 Windows PowerShell 5.1 下 `$LASTEXITCODE` 精确退出码透传；并在 `contextOpt` 规则中补充 `rg --max-columns 300 --max-filesize 2M` 约束。",
+      "【任务日志写爆实时巡检、全通道告警与一键安全清理（`ssd_guard.mjs` + 内存管理弹窗）】每 15 秒零读盘 `stat` 巡检 `brain/*/.system_generated/tasks/task-*.log`，发现 `≥5 MB` 活跃日志仍在持续变动（或单文件瞬时 `≥50 MB`）立即估算每秒全量重写速率并联动顶部告警横幅、桌面通知、桌宠气泡与 Webhook 提醒止血；「AGY 内存管理」弹窗新增「SSD 任务日志护盘」卡片及「清理历史大日志 / 清空全部旧日志」安全清理入口（严格跳过 10 分钟内活跃日志、符号链接与全部 `.db` 数据库）。",
+    ],
+  },
+  {
     version: "1.6.1",
     date: "2026-12-11",
     title: "修复 Issue #19（Windows 脱离 Job 延迟注入、经典旧版回弹、气泡误染与失焦省 GPU）、窄屏顶栏防溢出及跨会话界面实时同步",

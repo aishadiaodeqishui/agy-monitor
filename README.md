@@ -263,7 +263,12 @@ npm run pack
 ---
 
 <details>
-<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.1）</strong></summary>
+<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.2）</strong></summary>
+
+### `v1.6.2`（2026-12-13）— 「SSD 护盘防写爆」四层纵深防护（拦截超长单行/行数管道、16MB 顺序日志硬上限、写爆实时巡检告警与一键清理）
+- **封堵 `| head` / `| tail` 行数管道绕过漏洞（`hooks/output_slim_hook.mjs`）**：针对 Antigravity 后台任务日志 `LogProgress` 每秒全量重写导致的平方级 SSD 写放大漏洞，不再因 `| head -n`、`| tail -n`、`Select-Object -First/-Last` 等仅限行数的管道跳过拦截（仅放行明确字节上限 `head -c` / `tail -c` 与 `wc` / `Measure-Object`），并扩大覆盖至 `python`/`cat`/`Get-Content`/`findstr`/`curl`/`awk`/`sed`/`fd`/`tree` 等易爆输出命令。
+- **顺序流 `16 MB` 落盘硬上限与超长单行截断（`hooks/output_slim_runner.mjs`）**：运行期以真正顺序流写入 `slim_logs` 且单次达 `16 MB` 自动停写仅计数，改用头 `1 MB` + 滚动尾 `1 MB` 有界缓冲并对超长单行（`>4000` 字符）先截断再匹配，同时修复 Windows PowerShell 5.1 下 `$LASTEXITCODE` 精确退出码透传；并在 `contextOpt` 受控规则中增加 `rg --max-columns 300 --max-filesize 2M` 约束。
+- **实时任务日志写爆巡检、全通道预警与安全清理（`ssd_guard.mjs` + 内存管理弹窗）**：后台每 15 秒零读盘 `stat` 巡检 `brain/*/.system_generated/tasks/task-*.log`，发现 `≥5 MB` 活跃日志持续写入（或单文件瞬时 `≥50 MB`）即推算每秒全量重写速率，联动顶部全局横幅、桌面通知、桌宠气泡与 Webhook 提醒止血；「AGY 内存管理」弹窗新增 **「SSD 任务日志护盘」** 卡片与 `POST /api/memory/clean-task-logs` 接口，安全清理 10 分钟以上未活动的历史旧日志（绝不触碰活跃日志、符号链接与对话数据库）。
 
 ### `v1.6.1`（2026-12-11）— 修复 Issue #19（Windows 脱离 Job 延迟注入、经典旧版回弹、气泡误染与失焦省 GPU）、窄屏顶栏防溢出及跨会话界面实时同步
 - **修复 Windows 更新后原生注入不生效（Issue #19 · 脱离 Job Object 延迟应用）**：解决 Antigravity 宿主将子进程绑定至 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 导致 `asar_apply_worker` 随宿主退出被强杀的问题；新增无窗口 WMI `Win32_Process.Create` + 计划任务 `Schedule.Service` COM 脱离 Job 启动链路（自动合并 Electron 环境变量），并生成一次性兜底脚本 `apply_pending_asar.cmd` 与跨重启人工应用指引。

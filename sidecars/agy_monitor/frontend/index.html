@@ -3420,6 +3420,23 @@
             </div>
           </section>
 
+          <!-- SSD 任务日志防写爆护盘 -->
+          <section class="mem-section-card mem-settings-card mem-ssd-guard-card" id="memSsdGuardCard" aria-label="SSD 任务日志护盘">
+            <div class="mem-ssd-head">
+              <span class="mem-host-slim-title-group">
+                <span class="mem-section-title" data-i18n="memory.ssdGuardTitle">SSD 任务日志护盘</span>
+                <span class="other-status-pill is-on" id="memSsdStatusBadge" data-i18n="memory.ssdStatusHealthy">运行安全</span>
+              </span>
+              <div class="mem-ssd-actions">
+                <button class="mem-threshold-chip" id="memCleanTaskLogsBtn" type="button" data-i18n="memory.ssdCleanBtn">清理历史大日志</button>
+                <button class="mem-threshold-chip" id="memCleanAllTaskLogsBtn" type="button" data-i18n="memory.ssdCleanAllBtn">清空全部旧日志</button>
+              </div>
+            </div>
+            <div class="mem-ssd-summary" id="memSsdSummary">--</div>
+            <div class="mem-ssd-active-warn" id="memSsdActiveWarn" hidden></div>
+            <div class="mem-toggle-desc mem-ssd-note" data-i18n="memory.ssdGuardNote">已开启 run_command 顺序流瘦身（单次上限 16MB + 拦截超长单行）与 15 秒写爆巡检，仅清理超过 10 分钟未活动的旧日志，不触碰对话数据库。</div>
+          </section>
+
           <!-- 下放区：进程分类明细、单行预警提示与 Top 8 进程 -->
           <section class="mem-section-card" aria-label="分类内存占用">
             <div class="mem-section-title" data-i18n="memory.breakdownTitle">进程分类占用明细</div>

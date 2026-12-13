@@ -16,37 +16,142 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 export const SLIM_THRESHOLD_BYTES = 8500;
-const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+export const MAX_LOG_FILE_BYTES = 16 * 1024 * 1024;
+export const MAX_SINGLE_LINE_CHARS = 4000;
+const HEAD_CAPTURE_BYTES = 1024 * 1024;
+const TAIL_CAPTURE_BYTES = 1024 * 1024;
 const HEAD_LINES = 22;
 const TAIL_LINES = 32;
 const MAX_SIGNAL_LINES = 40;
 const SIGNAL_LINE_RE =
   /(?:\b(?:error|err!|fail|failed|failure|exception|traceback|panic|fatal|assert|AssertionError|TypeError|ReferenceError|SyntaxError|warning|warn|not ok|✖|✘|×|ERR_|ENOENT|EACCES|0xC0000142)\b|^\s*at\s+.+:\d+:\d+)/i;
 
-export function compressCommandOutput(rawText, { logFilePath = '', exitCode = 0 } = {}) {
+export function truncateLongLine(line, maxChars = MAX_SINGLE_LINE_CHARS) {
+  const s = String(line ?? '');
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  const lineBytes = Buffer.byteLength(s, 'utf8');
+  const headKeep = Math.min(600, Math.floor(maxChars * 0.6));
+  const tailKeep = Math.min(300, Math.floor(maxChars * 0.25));
+  const sizeLabel = lineBytes >= 1024 * 1024
+    ? `${(lineBytes / (1024 * 1024)).toFixed(2)}MB`
+    : `${(lineBytes / 1024).toFixed(1)}KB`;
+  return {
+    text: `${s.slice(0, headKeep)} ... [超长单行 ${sizeLabel} 已截断防写爆] ... ${s.slice(-tailKeep)}`,
+    truncated: true,
+  };
+}
+
+export function createBoundedStreamCollector({
+  headLimitBytes = HEAD_CAPTURE_BYTES,
+  tailLimitBytes = TAIL_CAPTURE_BYTES,
+} = {}) {
+  const headChunks = [];
+  const tailChunks = [];
+  let headBytes = 0;
+  let tailBytes = 0;
+  let totalBytes = 0;
+  let overflowed = false;
+
+  return {
+    push(buf) {
+      if (!Buffer.isBuffer(buf) || buf.length === 0) return;
+      totalBytes += buf.length;
+      if (!overflowed && headBytes + buf.length <= headLimitBytes) {
+        headChunks.push(buf);
+        headBytes += buf.length;
+        return;
+      }
+      if (!overflowed && headBytes < headLimitBytes) {
+        const remain = headLimitBytes - headBytes;
+        headChunks.push(buf.subarray(0, remain));
+        headBytes += remain;
+        overflowed = true;
+        const rest = buf.subarray(remain);
+        if (rest.length > 0) {
+          tailChunks.push(rest.length > tailLimitBytes ? rest.subarray(rest.length - tailLimitBytes) : rest);
+          tailBytes = tailChunks[tailChunks.length - 1].length;
+        }
+        return;
+      }
+      overflowed = true;
+      const chunk = buf.length > tailLimitBytes ? buf.subarray(buf.length - tailLimitBytes) : buf;
+      tailChunks.push(chunk);
+      tailBytes += chunk.length;
+      while (tailBytes > tailLimitBytes && tailChunks.length > 1) {
+        const dropped = tailChunks.shift();
+        tailBytes -= dropped.length;
+      }
+      if (tailBytes > tailLimitBytes && tailChunks.length === 1) {
+        const only = tailChunks[0];
+        tailChunks[0] = only.subarray(only.length - tailLimitBytes);
+        tailBytes = tailChunks[0].length;
+      }
+    },
+    getTotalBytes() {
+      return totalBytes;
+    },
+    isOverflowed() {
+      return overflowed;
+    },
+    toText() {
+      if (!overflowed) {
+        return Buffer.concat(headChunks).toString('utf8');
+      }
+      const omittedBytes = Math.max(0, totalBytes - headBytes - tailBytes);
+      const headText = Buffer.concat(headChunks).toString('utf8');
+      const tailText = Buffer.concat(tailChunks).toString('utf8');
+      const marker = `\n... [AGY SSD护盘：中间省略 ${(omittedBytes / (1024 * 1024)).toFixed(2)}MB 原始流以防内存与日志写爆] ...\n`;
+      return `${headText}${marker}${tailText}`;
+    },
+  };
+}
+
+export function compressCommandOutput(
+  rawText,
+  {
+    logFilePath = '',
+    exitCode = 0,
+    origTotalBytes = 0,
+    logCapHit = false,
+    maxLogBytes = MAX_LOG_FILE_BYTES,
+  } = {},
+) {
   const text = String(rawText || '');
-  const origBytes = Buffer.byteLength(text, 'utf8');
-  if (origBytes <= SLIM_THRESHOLD_BYTES) {
+  const rawBytes = Buffer.byteLength(text, 'utf8');
+  const origBytes = Math.max(rawBytes, Math.max(0, Number(origTotalBytes) || 0));
+  if (origBytes <= SLIM_THRESHOLD_BYTES && !logCapHit) {
     return {
       slimmed: false,
       origBytes,
       slimBytes: origBytes,
+      longLineTruncatedCount: 0,
+      logCapHit: false,
       output: text,
     };
   }
 
   const lines = text.split(/\r?\n/);
   const totalLines = lines.length;
-  const head = lines.slice(0, HEAD_LINES);
+  let longLineTruncatedCount = 0;
+  const safeLine = (ln) => {
+    const t = truncateLongLine(ln);
+    if (t.truncated) longLineTruncatedCount += 1;
+    return t.text;
+  };
+
+  const head = lines.slice(0, HEAD_LINES).map(safeLine);
   const tailStart = Math.max(HEAD_LINES, totalLines - TAIL_LINES);
-  const tail = lines.slice(tailStart);
+  const tail = lines.slice(tailStart).map(safeLine);
 
   const signalLines = [];
   for (let i = HEAD_LINES; i < tailStart; i += 1) {
     const ln = lines[i];
-    if (SIGNAL_LINE_RE.test(ln)) {
-      signalLines.push(`[L${i + 1}] ${ln.slice(0, 260)}`);
+    const probe = ln.length > MAX_SINGLE_LINE_CHARS ? ln.slice(0, MAX_SINGLE_LINE_CHARS) : ln;
+    if (SIGNAL_LINE_RE.test(probe)) {
+      signalLines.push(`[L${i + 1}] ${probe.slice(0, 260)}`);
       if (signalLines.length >= MAX_SIGNAL_LINES) break;
+    } else if (ln.length > MAX_SINGLE_LINE_CHARS) {
+      longLineTruncatedCount += 1;
     }
   }
 
@@ -73,9 +178,15 @@ export function compressCommandOutput(rawText, { logFilePath = '', exitCode = 0 
 
   const slimBytesInitial = Buffer.byteLength(folded, 'utf8');
   const savedPct = origBytes > 0 ? Math.max(0, Math.round(((origBytes - slimBytesInitial) / origBytes) * 100)) : 0;
+  const capMb = Math.max(1, Math.round((Number(maxLogBytes) || MAX_LOG_FILE_BYTES) / (1024 * 1024)));
+  const ssdTag = logCapHit ? ` | [SSD护盘: 原始日志超 ${capMb}MB 已停写防写爆]` : '';
+  const origSizeText =
+    origBytes >= 1024 * 1024
+      ? `${(origBytes / (1024 * 1024)).toFixed(2)}MB`
+      : `${(origBytes / 1024).toFixed(1)}KB`;
   const footer = [
     '',
-    `[AGY大日志瘦身] 原始 ${(origBytes / 1024).toFixed(1)}KB (${totalLines} 行) → ${(slimBytesInitial / 1024).toFixed(1)}KB（省 ${savedPct}%，exit=${exitCode}）${logFilePath ? ` | 完整日志: ${logFilePath}` : ''}`,
+    `[AGY大日志瘦身] 原始 ${origSizeText} (${totalLines} 行) → ${(slimBytesInitial / 1024).toFixed(1)}KB（省 ${savedPct}%，exit=${exitCode}）${logFilePath ? ` | 完整日志: ${logFilePath}` : ''}${ssdTag}`,
   ].join('\n');
   const output = `${folded}${footer}\n`;
   const slimBytes = Buffer.byteLength(output, 'utf8');
@@ -85,11 +196,16 @@ export function compressCommandOutput(rawText, { logFilePath = '', exitCode = 0 
     slimBytes,
     savedBytes: Math.max(0, origBytes - slimBytes),
     totalLines,
+    longLineTruncatedCount,
+    logCapHit: Boolean(logCapHit),
     output,
   };
 }
 
-function recordSlimStats(dataDir, { slimmed, origBytes, slimBytes, commandLine }) {
+function recordSlimStats(
+  dataDir,
+  { slimmed, origBytes, slimBytes, commandLine, logCapHit = false, longLineTruncatedCount = 0 },
+) {
   if (!dataDir) return;
   const statsPath = path.join(dataDir, 'output_slim_stats.json');
   const nowMs = Date.now();
@@ -98,6 +214,8 @@ function recordSlimStats(dataDir, { slimmed, origBytes, slimBytes, commandLine }
     totalIntercepted: 0,
     totalSlimmed: 0,
     totalSavedBytes: 0,
+    totalLogCapHits: 0,
+    totalLongLineTruncated: 0,
     recent: [],
     updatedAtMs: nowMs,
   };
@@ -110,6 +228,8 @@ function recordSlimStats(dataDir, { slimmed, origBytes, slimBytes, commandLine }
           totalIntercepted: Number(parsed.totalIntercepted || 0),
           totalSlimmed: Number(parsed.totalSlimmed || 0),
           totalSavedBytes: Number(parsed.totalSavedBytes || 0),
+          totalLogCapHits: Number(parsed.totalLogCapHits || 0),
+          totalLongLineTruncated: Number(parsed.totalLongLineTruncated || 0),
           recent: Array.isArray(parsed.recent) ? parsed.recent.slice(0, 12) : [],
           updatedAtMs: nowMs,
         };
@@ -119,6 +239,8 @@ function recordSlimStats(dataDir, { slimmed, origBytes, slimBytes, commandLine }
     // ignore
   }
   cur.totalIntercepted += 1;
+  if (logCapHit) cur.totalLogCapHits += 1;
+  if (longLineTruncatedCount > 0) cur.totalLongLineTruncated += longLineTruncatedCount;
   if (slimmed) {
     const saved = Math.max(0, origBytes - slimBytes);
     cur.totalSlimmed += 1;
@@ -128,6 +250,7 @@ function recordSlimStats(dataDir, { slimmed, origBytes, slimBytes, commandLine }
       origBytes,
       slimBytes,
       savedBytes: saved,
+      logCapHit: Boolean(logCapHit),
       atMs: nowMs,
     });
     cur.recent = cur.recent.slice(0, 12);
@@ -192,7 +315,8 @@ async function runFromSpec(specPath) {
 
   let child;
   if (process.platform === 'win32') {
-    const encoded = Buffer.from(commandLine, 'utf16le').toString('base64');
+    const psPayload = `${commandLine}\n$__agy_ok = $?\n$__agy_ec = $LASTEXITCODE\nif ($null -ne $__agy_ec -and $__agy_ec -ne 0) { exit $__agy_ec }\nif (-not $__agy_ok) { exit 1 }\nexit 0`;
+    const encoded = Buffer.from(psPayload, 'utf16le').toString('base64');
     child = spawn('powershell.exe', ['-NoProfile', '-EncodedCommand', encoded], {
       cwd: process.cwd(),
       env: process.env,
@@ -220,21 +344,70 @@ async function runFromSpec(specPath) {
     });
   }
 
-  const chunks = [];
+  const maxLogBytesEnv = Number(process.env.AGY_SSD_MAX_LOG_BYTES);
+  const maxLogBytes =
+    Number.isFinite(maxLogBytesEnv) && maxLogBytesEnv >= 16_384
+      ? Math.round(maxLogBytesEnv)
+      : MAX_LOG_FILE_BYTES;
+  const collector = createBoundedStreamCollector();
+  const initialPreLogChunks = [];
   let totalBytes = 0;
+  let logFileWrittenBytes = 0;
+  let logCapHit = false;
   let logStream = null;
+  let closingLogStream = null;
   let logFilePath = '';
 
+  const closeLogStreamOnce = () => {
+    if (!logStream) return;
+    const s = logStream;
+    logStream = null;
+    closingLogStream = s;
+    try {
+      s.end(() => {
+        if (closingLogStream === s) closingLogStream = null;
+      });
+    } catch {
+      closingLogStream = null;
+    }
+  };
+
+  const writeBoundedToLog = (buf) => {
+    if (!logStream || logCapHit || !Buffer.isBuffer(buf) || buf.length === 0) return;
+    const remaining = maxLogBytes - logFileWrittenBytes;
+    if (remaining <= 0) {
+      logCapHit = true;
+      closeLogStreamOnce();
+      return;
+    }
+    try {
+      if (buf.length <= remaining) {
+        logStream.write(buf);
+        logFileWrittenBytes += buf.length;
+      } else {
+        logStream.write(buf.subarray(0, remaining));
+        logFileWrittenBytes += remaining;
+        const capMb = Math.max(1, Math.round(maxLogBytes / (1024 * 1024)));
+        logStream.write(`\n... [AGY SSD护盘：单次顺序日志已达 ${capMb}MB 上限，后续输出仅计数不落盘] ...\n`);
+        logCapHit = true;
+        closeLogStreamOnce();
+      }
+    } catch {
+      logStream = null;
+    }
+  };
+
   const ensureLogFile = () => {
-    if (logStream || !dataDir) return;
+    if (logStream || logCapHit || !dataDir) return;
     try {
       const logDir = path.join(dataDir, 'slim_logs');
       fs.mkdirSync(logDir, { recursive: true });
       logFilePath = path.join(logDir, `cmd_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.log`);
       logStream = fs.createWriteStream(logFilePath, { encoding: 'utf8' });
-      for (const c of chunks) {
-        logStream.write(c);
+      for (const c of initialPreLogChunks) {
+        writeBoundedToLog(c);
       }
+      initialPreLogChunks.length = 0;
       pruneOldLogs(logDir, 30);
     } catch {
       logStream = null;
@@ -243,19 +416,16 @@ async function runFromSpec(specPath) {
   };
 
   const onChunk = (buf) => {
-    totalBytes += buf.length;
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf ?? ''), 'utf8');
+    totalBytes += b.length;
+    collector.push(b);
     if (totalBytes > SLIM_THRESHOLD_BYTES) {
-      ensureLogFile();
-    }
-    if (logStream) {
-      try {
-        logStream.write(buf);
-      } catch {
-        // ignore
+      if (!logStream && !logCapHit) {
+        ensureLogFile();
       }
-    }
-    if (totalBytes <= MAX_CAPTURE_BYTES) {
-      chunks.push(buf);
+      writeBoundedToLog(b);
+    } else if (!logCapHit) {
+      initialPreLogChunks.push(b);
     }
   };
 
@@ -270,19 +440,37 @@ async function runFromSpec(specPath) {
   child.on('close', (code) => {
     const exitCode = Number.isInteger(code) ? code : 1;
     const finish = () => {
-      const combined = Buffer.concat(chunks).toString('utf8');
-      const res = compressCommandOutput(combined, { logFilePath, exitCode });
+      const combined = collector.toText();
+      const res = compressCommandOutput(combined, {
+        logFilePath,
+        exitCode,
+        origTotalBytes: totalBytes,
+        logCapHit,
+        maxLogBytes,
+      });
       recordSlimStats(dataDir, {
         slimmed: res.slimmed,
         origBytes: Math.max(totalBytes, res.origBytes),
         slimBytes: res.slimBytes,
         commandLine,
+        logCapHit: res.logCapHit,
+        longLineTruncatedCount: res.longLineTruncatedCount,
       });
       process.stdout.write(res.output);
       process.exit(exitCode);
     };
     if (logStream) {
       logStream.end(finish);
+    } else if (closingLogStream && !closingLogStream.writableFinished) {
+      let done = false;
+      const runOnce = () => {
+        if (done) return;
+        done = true;
+        finish();
+      };
+      closingLogStream.once('finish', runOnce);
+      closingLogStream.once('close', runOnce);
+      setTimeout(runOnce, 500).unref?.();
     } else {
       finish();
     }

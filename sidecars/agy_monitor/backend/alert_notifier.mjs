@@ -5,6 +5,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { detectTaskLogWriteAmplification } from './ssd_guard.mjs';
 
 export const VALID_WEBHOOK_CHANNELS = ['feishu', 'wecom', 'dingtalk', 'bark', 'custom'];
 
@@ -487,6 +488,7 @@ export function detectBurnAnomaliesFromDb(
  */
 export function createAlertNotifier({
   cacheDbPath,
+  brainDir = '',
   getPrefs,
   stateFile = '',
   onPetAlertBubble = null,
@@ -499,6 +501,7 @@ export function createAlertNotifier({
   const activeAlerts = new Map(); // id -> alert object
   const cooldownMap = new Map(); // dedupeKey -> lastSentMs
   const dismissedMap = new Map(); // dedupeKey -> { untilMs, dismissedLatestMs }
+  const taskLogPrevMap = new Map(); // convId:fileName -> { sizeBytes, mtimeMs, seenAtMs }
   let latestPetBubble = null;
   let lastEvalAtMs = 0;
   let prevRunningIds = new Set();
@@ -708,6 +711,16 @@ export function createAlertNotifier({
       nowMs,
       burnThresholdK: notify.burnThresholdK,
     });
+    if (brainDir) {
+      try {
+        const ssdAnomalies = await detectTaskLogWriteAmplification(brainDir, taskLogPrevMap, { nowMs });
+        if (Array.isArray(ssdAnomalies) && ssdAnomalies.length > 0) {
+          found.unshift(...ssdAnomalies);
+        }
+      } catch {
+        // Non-fatal SSD guard scan failure
+      }
+    }
     const triggered = [];
     for (const item of found) {
       const titleMeta = convTitleMap && item.convId ? convTitleMap.get(item.convId) : null;

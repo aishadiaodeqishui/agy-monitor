@@ -26,10 +26,12 @@ import {
 } from './backdrop_manager.mjs';
 import { readNativeHudHeartbeat } from './hud_injector.mjs';
 import { atomicWriteJson } from './paths.mjs';
+import { cleanupStaleTaskLogs, scanTaskLogs } from './ssd_guard.mjs';
 import { detectWindowsHostEnv } from './wsl_bridge.mjs';
 
 const SNAPSHOT_TTL_MS = 2500;
 const CONV_DB_SCAN_TTL_MS = 15_000;
+const TASK_LOGS_SCAN_TTL_MS = 45_000;
 const AUTO_GUARD_TICK_MS = 30_000;
 const EMERGENCY_COOLDOWN_MS = 45_000;
 const EMERGENCY_SYS_LOAD_PCT = 88;
@@ -609,6 +611,8 @@ export function createMemoryManager({
   let optimizeInFlight = null;
   let cachedConvDb = null;
   let cachedConvDbAtMs = 0;
+  let cachedTaskLogs = null;
+  let cachedTaskLogsAtMs = 0;
   let lastOptimize = null;
   let autoGuardTimer = null;
   let autoGuardCount = 0;
@@ -718,6 +722,16 @@ export function createMemoryManager({
     return cachedConvDb;
   }
 
+  async function getTaskLogsCached({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && cachedTaskLogs && cachedTaskLogsAtMs > 0 && now - cachedTaskLogsAtMs < TASK_LOGS_SCAN_TTL_MS) {
+      return cachedTaskLogs;
+    }
+    cachedTaskLogs = await scanTaskLogs(paths?.brainDir).catch(() => null);
+    cachedTaskLogsAtMs = now;
+    return cachedTaskLogs;
+  }
+
   async function requestHostDeepReclaim({ timeoutMs = 900 } = {}) {
     if (!paths?.pluginDataDir) {
       return { attempted: false, supported: false, reason: 'no_data_dir' };
@@ -767,11 +781,12 @@ export function createMemoryManager({
     return { attempted: true, supported: true, ok: false, reason: 'ack_timeout' };
   }
 
-  async function buildEnrichedStatus(rawSnap) {
-    const [prefs, themes, largestConvDb] = await Promise.all([
+  async function buildEnrichedStatus(rawSnap, { forceTaskLogs = false } = {}) {
+    const [prefs, themes, largestConvDb, taskLogs] = await Promise.all([
       storage?.getPrefs?.().catch(() => ({})) || Promise.resolve({}),
       storage?.getThemes?.().catch(() => ({})) || Promise.resolve({}),
       getLargestConvDbCached(),
+      getTaskLogsCached({ force: forceTaskLogs }),
     ]);
     const zeroUiaMode = Boolean(themes?.zeroUiaMode);
     const memoryGuard = prefs?.memoryGuard || {
@@ -801,9 +816,40 @@ export function createMemoryManager({
       zeroUiaMode,
       hostSlim,
     });
+    if (taskLogs && Array.isArray(classified.diagnostics)) {
+      if (Array.isArray(taskLogs.activeOversized) && taskLogs.activeOversized.length > 0) {
+        const topAct = taskLogs.activeOversized[0];
+        classified.diagnostics.unshift({
+          id: 'ssd_task_log_active',
+          level: 'danger',
+          code: 'ssd_task_log_active',
+          data: {
+            count: taskLogs.activeOversized.length,
+            fileName: topAct.fileName,
+            sizeMb: topAct.sizeMb,
+            estimatedWriteRateMbPerSec: topAct.estimatedWriteRateMbPerSec,
+            convId: topAct.convId,
+          },
+        });
+      } else if (taskLogs.cleanableCount > 0) {
+        classified.diagnostics.push({
+          id: 'ssd_task_log_stale',
+          level: 'warn',
+          code: 'ssd_task_log_stale',
+          action: 'clean_task_logs',
+          data: {
+            cleanableCount: taskLogs.cleanableCount,
+            cleanableMb: taskLogs.cleanableMb,
+            totalFiles: taskLogs.totalFiles,
+            totalMb: taskLogs.totalMb,
+          },
+        });
+      }
+    }
     lastSeenRendererCount = Number(classified?.groups?.hostRenderers?.count || 0);
     return {
       ...classified,
+      taskLogs,
       settings: {
         zeroUiaMode,
         memoryGuard: {
@@ -835,7 +881,7 @@ export function createMemoryManager({
     const work = (async () => {
       const extraPidSet = collectExtraPids();
       const rawSnap = await invokeNativeSnapshot(extraPidSet);
-      const status = await buildEnrichedStatus(rawSnap);
+      const status = await buildEnrichedStatus(rawSnap, { forceTaskLogs: force });
       cachedStatus = status;
       cachedAtMs = Date.now();
       return status;
@@ -1069,11 +1115,32 @@ export function createMemoryManager({
     }
   }
 
+  async function cleanTaskLogs({ minSizeMb = 5, allStale = false } = {}) {
+    const parsedMb = Number(minSizeMb);
+    const minSizeBytes =
+      Number.isFinite(parsedMb) && parsedMb >= 0
+        ? Math.round(parsedMb * 1024 * 1024)
+        : 5 * 1024 * 1024;
+    const cleanup = await cleanupStaleTaskLogs(paths?.brainDir, {
+      minSizeBytes,
+      allStale: Boolean(allStale),
+    });
+    cachedTaskLogsAtMs = 0;
+    const status = await getStatus({ force: true });
+    return {
+      ok: Boolean(cleanup.ok),
+      error: cleanup.error || '',
+      cleanup,
+      status,
+    };
+  }
+
   return {
     getStatus,
     optimizeNow,
     restartCompanions,
     updateSettings,
+    cleanTaskLogs,
     runAutoGuardTick,
     startAutoGuard,
     stopAutoGuard,

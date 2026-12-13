@@ -19,10 +19,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const RUNNER_PATH = path.join(__dirname, 'output_slim_runner.mjs');
 
-// Commands prone to >10KB noisy stdout/stderr that benefit from transparent slimming.
+// Commands prone to >10KB noisy stdout/stderr or runaway single-line dumps (e.g. minified JSON)
+// that can trigger Antigravity's per-second full-buffer task-log rewrite amplification.
 // Intentionally excludes short operational `npm run <misc>` scripts (e.g. sync/pack/version).
 const NOISY_CMD_RE =
-  /\b(?:npm\s+(?:test|install|ci|audit|ls|outdated|run\s+(?:test|build|lint|check|typecheck|e2e|bench|compile|verify|ci|coverage)\b)|pnpm\s+(?:test|install|build|lint|run\s+(?:test|build|lint|check|typecheck|e2e|compile|verify|coverage)\b)|yarn\s+(?:test|build|install|lint|typecheck|e2e|coverage)|npx\s+(?:tsc|eslint|vitest|jest|playwright|vite|webpack|next|turbo)|pytest\b|python(?:3)?\s+-m\s+(?:pytest|unittest)|cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|mvn\b|gradle\b|gradlew\b|dotnet\s+(?:test|build)|make\b|cmake\b|tsc\b|eslint\b|vitest\b|jest\b|docker\s+(?:logs|build)\b|kubectl\s+logs\b|git\s+(?:log|diff)\b|rg\b|grep\b|Select-String\b|Get-ChildItem\b.*-Recurse|find\b)\b/i;
+  /(?:\b(?:npm\s+(?:test|install|ci|audit|ls|outdated|run\s+(?:test|build|lint|check|typecheck|e2e|bench|compile|verify|ci|coverage)\b)|pnpm\s+(?:test|install|build|lint|run\s+(?:test|build|lint|check|typecheck|e2e|compile|verify|coverage)\b)|yarn\s+(?:test|build|install|lint|typecheck|e2e|coverage)|npx\s+(?:tsc|eslint|vitest|jest|playwright|vite|webpack|next|turbo)|pytest\b|python(?:3)?\s+-m\s+(?:pytest|unittest)|pip(?:3)?\s+(?:install|list|freeze|check)\b|uv\s+(?:pip|sync|run)\b|cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|mvn\b|gradle\b|gradlew\b|dotnet\s+(?:test|build)|make\b|cmake\b|tsc\b|eslint\b|vitest\b|jest\b|docker\s+(?:logs|build|compose\s+logs)\b|kubectl\s+logs\b|git\s+(?:log|diff|show|grep)\b|rg\b|grep\b|egrep\b|fgrep\b|findstr\b|Select-String\b|Get-ChildItem\b.*-Recurse|find\b|fd\b|ag\b|ack\b|tree\b|awk\b|sed\b|curl\b|Invoke-RestMethod\b|Invoke-WebRequest\b)\b|(?:^|[;&|]\s*)(?:cat|type|Get-Content)\s+\S|(?:^|[;&|]\s*)python(?:3)?\s+(?!-V\b|--version\b)\S)/i;
 
 // Never wrap interactive, destructive, bounded-short, or already-wrapped commands
 const SKIP_CMD_RE =
@@ -30,6 +31,14 @@ const SKIP_CMD_RE =
 
 const SHORT_GIT_BOUNDED_RE =
   /^\s*git\s+(?:log|diff)\b.*(?:--stat\b|--shortstat\b|--name-only\b|--name-status\b|-n\s*[1-9]\b|--max-count=[1-9]\b)/i;
+
+const SHORT_HTTP_HEAD_RE = /^\s*curl\s+(?:-I\b|--head\b)/i;
+
+// Only skip commands whose final pipe enforces an explicit BYTE cap or pure line/word count.
+// Line-only caps like `| head -n 60`, `| tail -n 50`, or `| Select-Object -First 20` are NOT safe:
+// a single 245MB minified JSON line bypasses line caps and triggers Antigravity's 1Hz full-file rewrite.
+const SAFE_BYTE_BOUNDED_PIPE_RE =
+  /\|\s*(?:head\s+(?:-\s*c|--bytes(?:=|\s+))\s*\d+|tail\s+(?:-\s*c|--bytes(?:=|\s+))\s*\d+|wc(?:\s+-[lwcLm]+)*|Measure-Object(?:\s+-[A-Za-z]+)*)\s*$/i;
 
 function resolvePluginDataDirs(payload = {}) {
   const dirs = [];
@@ -86,8 +95,10 @@ export function shouldSlimCommand(commandLine, args = {}) {
   if (!cmd || cmd.length < 4 || cmd.length > 8000) return false;
   if (SKIP_CMD_RE.test(cmd)) return false;
   if (SHORT_GIT_BOUNDED_RE.test(cmd)) return false;
-  // Skip commands already explicitly piping to head/tail/Select-Object -First/-Last or writing output to file
-  if (/\|\s*(?:head|tail|Select-Object\s+-First|Select-Object\s+-Last|Measure-Object)\b/i.test(cmd)) {
+  if (SHORT_HTTP_HEAD_RE.test(cmd)) return false;
+  // Only skip commands with explicit byte caps (e.g. `| head -c 65536`) or pure count (`| wc`, `| Measure-Object`).
+  // Never skip `| head -n` / `| tail -n` / `| Select-Object -First` because minified single-line dumps bypass line caps.
+  if (SAFE_BYTE_BOUNDED_PIPE_RE.test(cmd)) {
     return false;
   }
   return NOISY_CMD_RE.test(cmd);

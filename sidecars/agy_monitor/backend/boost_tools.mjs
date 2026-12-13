@@ -1207,7 +1207,7 @@ export function buildBoostRulesBlock(rawBoost) {
   ];
   if (boost.contextOpt) {
     lines.push(
-      '- **上下文优化**：测试/构建优先 `boost_run_checks({ commands, cwd })` 折叠日志；常规读走 `read_file`（未改勿重读），仅反复复核 >500 行大文件用 `boost_read_delta`，压缩恢复后按需 `boost_context_ledger({ action: "snapshot" })`。',
+      '- **上下文优化**：测试/构建优先 `boost_run_checks({ commands, cwd })` 折叠日志；常规读走 `read_file`（未改勿重读），仅反复复核 >500 行大文件用 `boost_read_delta`，压缩恢复后按需 `boost_context_ledger({ action: "snapshot" })`；搜索禁无界超长单行（`rg` 加 `--max-columns 300 --max-filesize 2M`）防任务日志写爆磁盘。',
     );
   }
   if (boost.batchOps) {

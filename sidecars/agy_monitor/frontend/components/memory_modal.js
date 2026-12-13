@@ -112,6 +112,11 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
   const clearHostCacheToggle = document.getElementById("memClearHostCacheToggle");
   const copyGoEnvBtn = document.getElementById("memCopyGoEnvBtn");
   const copyGoEnvResetBtn = document.getElementById("memCopyGoEnvResetBtn");
+  const ssdStatusBadge = document.getElementById("memSsdStatusBadge");
+  const ssdSummaryEl = document.getElementById("memSsdSummary");
+  const ssdActiveWarnEl = document.getElementById("memSsdActiveWarn");
+  const cleanTaskLogsBtn = document.getElementById("memCleanTaskLogsBtn");
+  const cleanAllTaskLogsBtn = document.getElementById("memCleanAllTaskLogsBtn");
   const footerMetaEl = document.getElementById("memoryFooterMeta");
 
   let translator = typeof t === "function" ? t : (k) => k;
@@ -120,6 +125,7 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
   let loading = false;
   let optimizing = false;
   let restarting = false;
+  let cleaningTaskLogs = false;
   let savingSettings = false;
   let pollTimer = null;
   let destroyed = false;
@@ -147,7 +153,10 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
       return;
     }
     const totalMb = lastStatus.summary.totalPrivateWsMb || 0;
-    const level = lastStatus.level || "healthy";
+    const hasSsdStorm =
+      Array.isArray(lastStatus.taskLogs?.activeOversized) &&
+      lastStatus.taskLogs.activeOversized.length > 0;
+    const level = hasSsdStorm ? "high" : lastStatus.level || "healthy";
     triggerBtn.classList.add(`is-${level}`);
     triggerLabel.textContent = formatMemCompact(totalMb);
     const sys = lastStatus.system || {};
@@ -155,10 +164,13 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
       sys.totalMb > 0
         ? ` · ${tr("memory.pillSystem", "系统占用 {pct}%", { pct: sys.loadPct || 0 })}`
         : "";
+    const ssdHint = hasSsdStorm
+      ? ` · ⚠ ${tr("memory.ssdStatusDanger", "正在写爆")}`
+      : "";
     triggerBtn.title = `${tr("memory.pillTooltip", "AGY 专用物理内存：{mem}（{count} 个进程）", {
       mem: formatMemDetail(totalMb),
       count: lastStatus.summary.processCount || 0,
-    })}${sysHint}`;
+    })}${sysHint}${ssdHint}`;
   }
 
   function renderDiagnostics(diags) {
@@ -228,6 +240,25 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
           avail: formatMemDetail(data.availableMb),
           total: formatMemDetail(data.totalMb),
         });
+      } else if (d.code === "ssd_task_log_active") {
+        shortLine = `${tr("memory.diagSsdActiveTitle", "SSD 写爆风险：{file}（{size}）", {
+          file: data.fileName || "task.log",
+          size: formatMemDetail(data.sizeMb),
+        })} · ~${formatMemDetail(data.estimatedWriteRateMbPerSec || data.sizeMb)}/s`;
+        fullTip = tr(
+          "memory.diagSsdActiveDetail",
+          "后台任务日志仍在持续写入，触发宿主每秒全量重写（约 {rate}/s），请立即中止对应会话命令或重启 Antigravity。",
+          { rate: formatMemDetail(data.estimatedWriteRateMbPerSec || data.sizeMb) }
+        );
+      } else if (d.code === "ssd_task_log_stale") {
+        shortLine = tr("memory.diagSsdStaleTitle", "历史超大任务日志 {count} 个（{size}）", {
+          count: data.cleanableCount || 0,
+          size: formatMemDetail(data.cleanableMb),
+        });
+        fullTip = tr(
+          "memory.diagSsdStaleDetail",
+          "均为 10 分钟以上未活动的历史 task-*.log，一键清理可释放磁盘空间且不影响对话数据库。"
+        );
       } else {
         shortLine = String(d.code || d.id || "");
       }
@@ -237,18 +268,26 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
       textWrap.appendChild(titleEl);
       card.appendChild(textWrap);
 
-      if (d.action === "restart_companions" || d.action === "optimize_now") {
+      if (
+        d.action === "restart_companions" ||
+        d.action === "optimize_now" ||
+        d.action === "clean_task_logs"
+      ) {
         const actBtn = document.createElement("button");
         actBtn.type = "button";
         actBtn.className = "mem-diag-action-btn";
         actBtn.textContent =
           d.action === "restart_companions"
             ? tr("memory.actionRestartShort", "重启伴侣")
-            : tr("memory.actionOptimizeShort", "立即释放");
-        actBtn.disabled = optimizing || restarting;
+            : d.action === "clean_task_logs"
+              ? tr("memory.actionCleanLogsShort", "清理大日志")
+              : tr("memory.actionOptimizeShort", "立即释放");
+        actBtn.disabled = optimizing || restarting || cleaningTaskLogs;
         actBtn.addEventListener("click", () => {
           if (d.action === "restart_companions") {
             void handleRestartCompanions();
+          } else if (d.action === "clean_task_logs") {
+            void handleCleanTaskLogs({ allStale: false });
           } else {
             void handleOptimizeNow();
           }
@@ -479,6 +518,76 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
     renderSlimChips(hostV8Chips, V8_MEM_PRESETS, hostSlim.v8MaxOldSpaceMb, "v8MaxOldSpaceMb");
   }
 
+  function renderSsdGuard(status) {
+    const tl = status?.taskLogs;
+    if (ssdStatusBadge) {
+      ssdStatusBadge.classList.remove("is-on", "is-warn", "is-danger", "is-muted");
+      if (!tl) {
+        ssdStatusBadge.classList.add("is-muted");
+        ssdStatusBadge.textContent = "--";
+      } else if (tl.status === "danger") {
+        ssdStatusBadge.classList.add("is-danger");
+        ssdStatusBadge.textContent = tr("memory.ssdStatusDanger", "正在写爆");
+      } else if (tl.status === "warn") {
+        ssdStatusBadge.classList.add("is-warn");
+        ssdStatusBadge.textContent = tr("memory.ssdStatusWarn", "有历史大日志");
+      } else {
+        ssdStatusBadge.classList.add("is-on");
+        ssdStatusBadge.textContent = tr("memory.ssdStatusHealthy", "运行安全");
+      }
+    }
+    if (ssdSummaryEl) {
+      if (!tl) {
+        ssdSummaryEl.textContent = "--";
+      } else {
+        ssdSummaryEl.textContent = tr(
+          "memory.ssdSummary",
+          "共 {files} 个任务日志（{totalMb}）· ≥5MB 大日志 {oversized} 个（{oversizedMb}）",
+          {
+            files: tl.totalFiles || 0,
+            totalMb: formatMemDetail(tl.totalMb || 0),
+            oversized: tl.oversizedCount || 0,
+            oversizedMb: formatMemDetail(tl.oversizedMb || 0),
+          }
+        );
+      }
+    }
+    if (ssdActiveWarnEl) {
+      const topAct = Array.isArray(tl?.activeOversized) ? tl.activeOversized[0] : null;
+      if (topAct) {
+        ssdActiveWarnEl.hidden = false;
+        ssdActiveWarnEl.textContent = tr(
+          "memory.ssdActiveWarn",
+          "⚠ 活跃大日志 {file}（{size}）仍在写入，宿主每秒全量重写约 {rate}/s，请立即中止该会话后台命令或重启！",
+          {
+            file: topAct.fileName || "task.log",
+            size: formatMemDetail(topAct.sizeMb || 0),
+            rate: formatMemDetail(topAct.estimatedWriteRateMbPerSec || topAct.sizeMb || 0),
+          }
+        );
+      } else {
+        ssdActiveWarnEl.hidden = true;
+        ssdActiveWarnEl.textContent = "";
+      }
+    }
+    if (cleanTaskLogsBtn) {
+      const cleanable = Number(tl?.cleanableCount || 0);
+      cleanTaskLogsBtn.disabled = cleaningTaskLogs || cleanable <= 0;
+      cleanTaskLogsBtn.textContent = cleaningTaskLogs
+        ? tr("memory.ssdCleaning", "正在清理…")
+        : cleanable > 0
+          ? `${tr("memory.ssdCleanBtn", "清理历史大日志")} (${cleanable})`
+          : tr("memory.ssdCleanBtn", "清理历史大日志");
+    }
+    if (cleanAllTaskLogsBtn) {
+      const allStale = Number(tl?.allStaleCount || 0);
+      cleanAllTaskLogsBtn.disabled = cleaningTaskLogs || allStale <= 0;
+      cleanAllTaskLogsBtn.textContent = cleaningTaskLogs
+        ? tr("memory.ssdCleaning", "正在清理…")
+        : tr("memory.ssdCleanAllBtn", "清空全部旧日志");
+    }
+  }
+
   function renderModal() {
     renderPill();
     if (!modal) return;
@@ -531,6 +640,7 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
     }
 
     renderDiagnostics(st?.diagnostics);
+    renderSsdGuard(st);
     renderGroups(st);
     renderTopProcesses(st);
     renderSettings(st);
@@ -667,6 +777,41 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
     }
   }
 
+  async function handleCleanTaskLogs({ allStale = false } = {}) {
+    if (destroyed || cleaningTaskLogs) return;
+    cleaningTaskLogs = true;
+    renderModal();
+    try {
+      const res = await requestMemoryJson(apiFetch, "/api/memory/clean-task-logs", {
+        method: "POST",
+        body: JSON.stringify({ minSizeMb: 5, allStale: Boolean(allStale) }),
+      });
+      if (destroyed) return;
+      if (res && res.ok) {
+        if (res.status) lastStatus = res.status;
+        const c = res.cleanup || {};
+        if (Number(c.deletedCount || 0) > 0) {
+          onToast?.(
+            tr("memory.ssdCleanSuccess", "已安全清理 {count} 个旧任务日志，释放 {freed}", {
+              count: c.deletedCount,
+              freed: formatMemDetail(c.freedMb || 0),
+            }),
+            "success"
+          );
+        } else {
+          onToast?.(tr("memory.ssdCleanNone", "当前没有可安全清理的旧任务日志"), "info");
+        }
+      } else {
+        onToast?.(res?.error || tr("memory.ssdCleanFailed", "清理任务日志失败"), "error");
+      }
+    } catch (err) {
+      onToast?.(err?.message || tr("memory.ssdCleanFailed", "清理任务日志失败"), "error");
+    } finally {
+      cleaningTaskLogs = false;
+      if (!destroyed) renderModal();
+    }
+  }
+
   function open() {
     if (!modal || destroyed) return;
     isOpen = true;
@@ -712,6 +857,18 @@ export function createMemoryModal({ apiFetch, t, onToast } = {}) {
     const onResClick = () => void handleRestartCompanions();
     restartBtn.addEventListener("click", onResClick);
     cleanups.push(() => restartBtn.removeEventListener("click", onResClick));
+  }
+
+  if (cleanTaskLogsBtn) {
+    const onCleanLarge = () => void handleCleanTaskLogs({ allStale: false });
+    cleanTaskLogsBtn.addEventListener("click", onCleanLarge);
+    cleanups.push(() => cleanTaskLogsBtn.removeEventListener("click", onCleanLarge));
+  }
+
+  if (cleanAllTaskLogsBtn) {
+    const onCleanAll = () => void handleCleanTaskLogs({ allStale: true });
+    cleanAllTaskLogsBtn.addEventListener("click", onCleanAll);
+    cleanups.push(() => cleanAllTaskLogsBtn.removeEventListener("click", onCleanAll));
   }
 
   if (zeroUiaToggle) {

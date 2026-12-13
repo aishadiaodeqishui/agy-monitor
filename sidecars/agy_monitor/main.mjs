@@ -1604,6 +1604,7 @@ export function createMonitorHandlers({
     alertNotifier ||
     createAlertNotifier({
       cacheDbPath: resolvedPaths.cacheDbPath,
+      brainDir: resolvedPaths.brainDir,
       getPrefs: () => store.getPrefs(),
       stateFile: resolvedPaths.pluginDataDir
         ? path.join(resolvedPaths.pluginDataDir, 'alert_dismiss_state.json')
@@ -5030,6 +5031,20 @@ export function createMonitorHandlers({
     }
   });
 
+  register('POST', '/api/memory/clean-task-logs', async (data = {}) => {
+    try {
+      const minSizeMb = data?.minSizeMb !== undefined ? Number(data.minSizeMb) : 5;
+      const allStale = data?.allStale === true;
+      const result = await memory.cleanTaskLogs({ minSizeMb, allStale });
+      if (!result.ok) {
+        return errorResponse(ResponseCtor, 400, result.error || '清理任务日志失败');
+      }
+      return result;
+    } catch (err) {
+      return errorResponse(ResponseCtor, err?.status || 500, err);
+    }
+  });
+
   // Mount optional pluggable extensions (each isolated in extensions/<name>/)
   if (process.env.AGY_DISABLE_EXTENSIONS !== '1' && process.env.AGY_DISABLE_EXTENSIONS !== 'true') {
     for (const ext of installedExtensions) {
@@ -5264,6 +5279,7 @@ export async function startSidecarServer({
 
   const sharedAlertNotifier = createAlertNotifier({
     cacheDbPath: paths.cacheDbPath,
+    brainDir: paths.brainDir,
     getPrefs: () => storage.getPrefs(),
     stateFile: paths.pluginDataDir ? path.join(paths.pluginDataDir, 'alert_dismiss_state.json') : '',
     onPetAlertBubble: (bubble) => {
