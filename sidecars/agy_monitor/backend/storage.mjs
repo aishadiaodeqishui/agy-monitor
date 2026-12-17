@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteBuffer, atomicWriteJson } from './paths.mjs';
 import { DEFAULT_BOOST_CONFIG, normalizeBoostConfig } from './boost_tools.mjs';
-import { DEFAULT_PROXY_CONFIG, normalizeProxyConfig } from './proxy_manager.mjs';
+import { VALID_HOST_LANGUAGES, isValidHostLocaleCode } from './host_i18n.mjs';
 import { DEFAULT_GEMINI_NET_CONFIG, normalizeGeminiNetConfig } from './gemini_net_optimizer.mjs';
 import { DEFAULT_HOST_MEMORY_SLIM, normalizeHostMemorySlim } from './memory_manager.mjs';
 import {
@@ -19,7 +19,7 @@ import { DEFAULT_NOTIFY_CONFIG, normalizeNotifyConfig } from './alert_notifier.m
 import { getPlatformCapabilities } from './platform_caps.mjs';
 
 export const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-export const VALID_LANGUAGES = new Set(['zh-CN', 'en']);
+export const VALID_LANGUAGES = VALID_HOST_LANGUAGES;
 export const VALID_WP_FITS = new Set(['cover', 'contain']);
 export const VALID_UI_STYLES = new Set(['minimal', 'classic']);
 export const VALID_COMPOSER_STYLES = BUILTIN_COMPOSER_STYLE_SET;
@@ -179,7 +179,6 @@ export function getAntiBanPolicy(levelOrPrefs) {
     enabled: level !== 'off',
     blockAccounts: level === 'high' || level === 'medium' || level === 'strict',
     blockHostInject: level === 'medium' || level === 'strict',
-    blockProxy: level === 'medium' || level === 'strict',
     blockActiveQuotaRpc: level === 'strict',
   };
 }
@@ -199,7 +198,6 @@ function defaultPrefs() {
     antiBanProfiles: {},
     liteMode: false,
     boost: { ...DEFAULT_BOOST_CONFIG },
-    proxy: { ...DEFAULT_PROXY_CONFIG, enabled: false },
     geminiNet: { ...DEFAULT_GEMINI_NET_CONFIG },
     notify: normalizeNotifyConfig(DEFAULT_NOTIFY_CONFIG),
     memoryGuard: {
@@ -214,7 +212,6 @@ function defaultPrefs() {
 function normalizeAntiBanProfile(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const out = {};
-  if (typeof raw.proxyEnabled === 'boolean') out.proxyEnabled = raw.proxyEnabled;
   if (raw.hostThemeMode === 'inject' || raw.hostThemeMode === 'cdp' || raw.hostThemeMode === 'backdrop') {
     out.hostThemeMode = raw.hostThemeMode;
   }
@@ -225,7 +222,7 @@ function normalizeAntiBanProfile(raw) {
   if (typeof raw.backdropEnabled === 'boolean') out.backdropEnabled = raw.backdropEnabled;
   if (typeof raw.hudEnabled === 'boolean') out.hudEnabled = raw.hudEnabled;
   if (typeof raw.quotaQueryEnabled === 'boolean') out.quotaQueryEnabled = raw.quotaQueryEnabled;
-  if (VALID_LANGUAGES.has(raw.language)) out.language = raw.language;
+  if (isValidHostLocaleCode(raw.language)) out.language = raw.language.trim();
   if (typeof raw.accountsAutoSwitchEnabled === 'boolean') {
     out.accountsAutoSwitchEnabled = raw.accountsAutoSwitchEnabled;
   }
@@ -654,12 +651,6 @@ export function createStorage(paths) {
       typeof raw.antiBanMode === 'boolean' ? raw.antiBanMode : undefined,
     );
     const boost = normalizeBoostConfig(raw.boost);
-
-    const rawProxy =
-      raw.proxy && typeof raw.proxy === 'object'
-        ? raw.proxy
-        : { ...DEFAULT_PROXY_CONFIG, enabled: !getAntiBanPolicy(resolvedAntiBanLevel).blockProxy };
-    const proxy = normalizeProxyConfig(rawProxy);
     const geminiNet = normalizeGeminiNetConfig(raw.geminiNet);
     const notify = normalizeNotifyConfig(raw.notify);
 
@@ -676,7 +667,7 @@ export function createStorage(paths) {
 
     return {
       version: 1,
-      language: VALID_LANGUAGES.has(raw.language) ? raw.language : base.language,
+      language: isValidHostLocaleCode(raw.language) ? raw.language.trim() : base.language,
       windowCap,
       contextWindowCap: windowCap,
       defaultModel,
@@ -700,7 +691,6 @@ export function createStorage(paths) {
           ? raw.liteMode
           : base.liteMode,
       boost,
-      proxy,
       geminiNet,
       notify,
       memoryGuard,

@@ -8,6 +8,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,15 +17,448 @@ const __dirname = path.dirname(__filename);
 const DICT_FILE = path.join(__dirname, 'host_i18n_dict.json');
 
 export const HOST_I18N_VERSION = '2.1.0';
+export const MIN_OFFICIAL_I18N_APP_VERSION = '2.0.0';
+export const OFFICIAL_I18N_META_FILENAME = 'official_i18n_meta.json';
+
+export const OFFICIAL_HOST_LANGUAGES = Object.freeze([
+  Object.freeze({ code: 'zh-CN', label: '简体中文', labelEn: 'Simplified Chinese' }),
+  Object.freeze({ code: 'zh-TW', label: '繁體中文', labelEn: 'Traditional Chinese' }),
+  Object.freeze({ code: 'en', label: 'English', labelEn: 'English' }),
+  Object.freeze({ code: 'ja', label: '日本語', labelEn: 'Japanese' }),
+  Object.freeze({ code: 'ko', label: '한국어', labelEn: 'Korean' }),
+  Object.freeze({ code: 'fr', label: 'Français', labelEn: 'French' }),
+  Object.freeze({ code: 'de', label: 'Deutsch', labelEn: 'German' }),
+  Object.freeze({ code: 'es', label: 'Español', labelEn: 'Spanish' }),
+  Object.freeze({ code: 'it', label: 'Italiano', labelEn: 'Italian' }),
+  Object.freeze({ code: 'pt-BR', label: 'Português (BR)', labelEn: 'Portuguese (BR)' }),
+  Object.freeze({ code: 'ru', label: 'Русский', labelEn: 'Russian' }),
+  Object.freeze({ code: 'vi', label: 'Tiếng Việt', labelEn: 'Vietnamese' }),
+  Object.freeze({ code: 'id', label: 'Bahasa Indonesia', labelEn: 'Indonesian' }),
+  Object.freeze({ code: 'th', label: 'ไทย', labelEn: 'Thai' }),
+  Object.freeze({ code: 'tr', label: 'Türkçe', labelEn: 'Turkish' }),
+]);
+
+const OFFICIAL_LANGUAGE_MAP = new Map(OFFICIAL_HOST_LANGUAGES.map((item) => [item.code, item]));
+const OFFICIAL_LANGUAGE_ORDER = new Map(OFFICIAL_HOST_LANGUAGES.map((item, idx) => [item.code, idx]));
+const PSEUDO_LOCALES = new Set(['en-XA']);
+const SAFE_LOCALE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
+
+export const LEGACY_HOST_LANGUAGES = new Set(['zh-CN', 'en']);
+export const VALID_HOST_LANGUAGES = new Set(OFFICIAL_HOST_LANGUAGES.map((item) => item.code));
+
+export function isValidHostLocaleCode(raw) {
+  if (typeof raw !== 'string') return false;
+  const code = raw.trim();
+  if (!code || PSEUDO_LOCALES.has(code)) return false;
+  return VALID_HOST_LANGUAGES.has(code) || SAFE_LOCALE_RE.test(code);
+}
+
+export function getHostLanguageMeta(code) {
+  const clean = typeof code === 'string' ? code.trim() : '';
+  const known = OFFICIAL_LANGUAGE_MAP.get(clean);
+  if (known) return { ...known };
+  return { code: clean || 'en', label: clean || 'English', labelEn: clean || 'English' };
+}
+
+export function getHostLanguageLabel(code) {
+  return getHostLanguageMeta(code).label;
+}
+
+export function buildLanguageMetaList(locales) {
+  const list = Array.isArray(locales) && locales.length > 0 ? locales : ['zh-CN', 'en'];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const code = typeof raw === 'string' ? raw.trim() : '';
+    if (!code || seen.has(code) || PSEUDO_LOCALES.has(code)) continue;
+    seen.add(code);
+    out.push(getHostLanguageMeta(code));
+  }
+  out.sort((a, b) => {
+    const oa = OFFICIAL_LANGUAGE_ORDER.has(a.code) ? OFFICIAL_LANGUAGE_ORDER.get(a.code) : 999;
+    const ob = OFFICIAL_LANGUAGE_ORDER.has(b.code) ? OFFICIAL_LANGUAGE_ORDER.get(b.code) : 999;
+    if (oa !== ob) return oa - ob;
+    return a.code.localeCompare(b.code);
+  });
+  return out;
+}
+
+export function parseSemverTuple(raw) {
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(raw || '').trim());
+  if (!m) return null;
+  return [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0];
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
 
 let cachedBundle = null;
 let cachedSelfContainedScript = '';
 let cachedApplyExpr = '';
+let cachedOfficialProbe = null;
 
 export function clearHostI18nCache() {
   cachedBundle = null;
   cachedSelfContainedScript = '';
   cachedApplyExpr = '';
+  cachedOfficialProbe = null;
+}
+
+export function clearOfficialHostI18nCache() {
+  cachedOfficialProbe = null;
+}
+
+export function resolveLanguageServerPath(paths = {}, asarPath = '') {
+  if (typeof paths?.languageServerPath === 'string') {
+    return paths.languageServerPath;
+  }
+  const candidates = [];
+  const effectiveAsar = typeof asarPath === 'string' && asarPath.trim()
+    ? asarPath.trim()
+    : (typeof paths?.hostAsarPath === 'string' ? paths.hostAsarPath.trim() : '');
+
+  if (effectiveAsar) {
+    const resDir = path.dirname(effectiveAsar);
+    const isWinStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(resDir) || resDir.startsWith('/mnt/');
+    if (isWinStyle) {
+      candidates.push(path.join(resDir, 'bin', 'language_server.exe'));
+      candidates.push(path.join(resDir, 'bin', 'language_server'));
+    } else {
+      candidates.push(path.join(resDir, 'bin', 'language_server'));
+      candidates.push(path.join(resDir, 'bin', 'language_server.exe'));
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    candidates.push(
+      path.join(localAppData, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'),
+      path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'),
+      path.join(programFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
+      path.join(os.homedir(), 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server'),
+    );
+  } else {
+    candidates.push(
+      '/opt/Antigravity/resources/bin/language_server',
+      '/usr/share/antigravity/resources/bin/language_server',
+      path.join(os.homedir(), '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'),
+    );
+  }
+
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (!cand || seen.has(cand)) continue;
+    seen.add(cand);
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return '';
+}
+
+/**
+ * Stream-scans the Antigravity `language_server` binary for an embedded official WebUI ZIP
+ * containing `main.js` and `i18n/*.json` catalogs without extracting files or loading the
+ * whole binary into memory.
+ */
+export function scanEmbeddedOfficialI18nZip(lsPath) {
+  if (!lsPath || typeof lsPath !== 'string') {
+    return { found: false, hasMainJs: false, locales: [], error: 'ls_path_empty' };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(lsPath);
+    if (!stat.isFile() || stat.size < 64) {
+      return { found: false, hasMainJs: false, locales: [], error: 'ls_invalid_file' };
+    }
+  } catch {
+    return { found: false, hasMainJs: false, locales: [], error: 'ls_not_found' };
+  }
+
+  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const EOCD_SIG = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  const buf = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, stat.size));
+  const sig4 = Buffer.allocUnsafe(4);
+  let fd = -1;
+
+  try {
+    fd = fs.openSync(lsPath, 'r');
+    let pos = 0;
+    let bestLocales = [];
+    let bestHasMainJs = false;
+
+    while (pos < stat.size) {
+      const toRead = Math.min(buf.length, stat.size - pos);
+      const n = fs.readSync(fd, buf, 0, toRead, pos);
+      if (n <= 0) break;
+      const view = n === buf.length ? buf : buf.subarray(0, n);
+      let idx = 0;
+      while ((idx = view.indexOf(EOCD_SIG, idx)) >= 0) {
+        if (idx + 22 <= n) {
+          const entries = view.readUInt16LE(idx + 10);
+          const cdSize = view.readUInt32LE(idx + 12);
+          const cdOff = view.readUInt32LE(idx + 16);
+          const eocdPos = pos + idx;
+          const zipStart = eocdPos - cdSize - cdOff;
+          if (
+            entries > 0 &&
+            entries <= 50000 &&
+            cdSize >= 46 &&
+            cdSize <= 32 * 1024 * 1024 &&
+            zipStart >= 0 &&
+            zipStart + cdOff + cdSize <= stat.size
+          ) {
+            const sigRead = fs.readSync(fd, sig4, 0, 4, zipStart);
+            if (
+              sigRead === 4 &&
+              sig4[0] === 0x50 &&
+              sig4[1] === 0x4b &&
+              (sig4[2] === 0x03 || sig4[2] === 0x05)
+            ) {
+              const cd = Buffer.allocUnsafe(cdSize);
+              const cdRead = fs.readSync(fd, cd, 0, cdSize, zipStart + cdOff);
+              if (cdRead === cdSize) {
+                let o = 0;
+                let hasMainJs = false;
+                const foundLocales = new Set();
+                for (let i = 0; i < entries && o + 46 <= cdSize; i += 1) {
+                  if (cd.readUInt32LE(o) !== 0x02014b50) break;
+                  const nLen = cd.readUInt16LE(o + 28);
+                  const eLen = cd.readUInt16LE(o + 30);
+                  const cLen = cd.readUInt16LE(o + 32);
+                  if (o + 46 + nLen > cdSize) break;
+                  const name = cd.toString('utf8', o + 46, o + 46 + nLen);
+                  if (name === 'main.js') {
+                    hasMainJs = true;
+                  } else {
+                    const m = /^i18n\/([A-Za-z0-9_-]+)\.json$/.exec(name);
+                    if (m && isValidHostLocaleCode(m[1])) {
+                      foundLocales.add(m[1]);
+                    }
+                  }
+                  o += 46 + nLen + eLen + cLen;
+                }
+                if (
+                  hasMainJs &&
+                  foundLocales.has('en') &&
+                  foundLocales.has('zh-CN') &&
+                  foundLocales.size >= bestLocales.length
+                ) {
+                  bestHasMainJs = true;
+                  bestLocales = buildLanguageMetaList([...foundLocales]).map((item) => item.code);
+                }
+              }
+            }
+          }
+        }
+        idx += 4;
+      }
+      if (pos + n >= stat.size) break;
+      pos += Math.max(1, n - 21);
+    }
+
+    return {
+      found: bestHasMainJs && bestLocales.length >= 2,
+      hasMainJs: bestHasMainJs,
+      locales: bestLocales,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  } catch (err) {
+    return {
+      found: false,
+      hasMainJs: false,
+      locales: [],
+      error: err?.message || 'scan_error',
+    };
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function writeOfficialMetaCacheSync(pluginDataDir, meta) {
+  if (!pluginDataDir) return;
+  try {
+    fs.mkdirSync(pluginDataDir, { recursive: true });
+    const filePath = path.join(pluginDataDir, OFFICIAL_I18N_META_FILENAME);
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), 'utf8');
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.writeFileSync(filePath, JSON.stringify(meta, null, 2), 'utf8');
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // non-fatal cache write
+  }
+}
+
+function readOfficialMetaCacheSync(pluginDataDir) {
+  if (!pluginDataDir) return null;
+  try {
+    const filePath = path.join(pluginDataDir, OFFICIAL_I18N_META_FILENAME);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect whether the installed Antigravity client supports official built-in i18n language packs.
+ * Checks both client semver (>= MIN_OFFICIAL_I18N_APP_VERSION when known) and presence of the
+ * official `i18n/en.json` + `i18n/zh-CN.json` + `main.js` bundle inside `language_server`.
+ * Automatically signals `legacyFallback: true` whenever version is too old or the pack is missing.
+ */
+export function inspectOfficialHostI18nSupport({
+  paths = {},
+  asarPath = '',
+  appVersion = '',
+  force = false,
+} = {}) {
+  const cleanVersion = typeof appVersion === 'string' ? appVersion.trim() : '';
+  const fallbackLanguages = buildLanguageMetaList(['zh-CN', 'en']);
+
+  if (cleanVersion && parseSemverTuple(cleanVersion) && compareSemver(cleanVersion, MIN_OFFICIAL_I18N_APP_VERSION) < 0) {
+    return {
+      supported: false,
+      reason: 'app_version_too_old',
+      appVersion: cleanVersion,
+      minAppVersion: MIN_OFFICIAL_I18N_APP_VERSION,
+      lsPath: '',
+      locales: [],
+      languages: fallbackLanguages,
+      localeCount: 0,
+      legacyFallback: true,
+    };
+  }
+
+  const lsPath = resolveLanguageServerPath(paths, asarPath);
+  if (!lsPath) {
+    return {
+      supported: false,
+      reason: 'ls_not_found',
+      appVersion: cleanVersion,
+      minAppVersion: MIN_OFFICIAL_I18N_APP_VERSION,
+      lsPath: '',
+      locales: [],
+      languages: fallbackLanguages,
+      localeCount: 0,
+      legacyFallback: true,
+    };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(lsPath);
+    if (!stat.isFile()) {
+      return {
+        supported: false,
+        reason: 'ls_not_found',
+        appVersion: cleanVersion,
+        minAppVersion: MIN_OFFICIAL_I18N_APP_VERSION,
+        lsPath,
+        locales: [],
+        languages: fallbackLanguages,
+        localeCount: 0,
+        legacyFallback: true,
+      };
+    }
+  } catch {
+    return {
+      supported: false,
+      reason: 'ls_not_found',
+      appVersion: cleanVersion,
+      minAppVersion: MIN_OFFICIAL_I18N_APP_VERSION,
+      lsPath,
+      locales: [],
+      languages: fallbackLanguages,
+      localeCount: 0,
+      legacyFallback: true,
+    };
+  }
+
+  const cacheKey = `${lsPath}|${stat.mtimeMs}|${stat.size}|${cleanVersion}`;
+  if (!force && cachedOfficialProbe && cachedOfficialProbe.cacheKey === cacheKey) {
+    return cachedOfficialProbe.result;
+  }
+
+  let scan = null;
+  if (!force && paths?.pluginDataDir) {
+    const diskCache = readOfficialMetaCacheSync(paths.pluginDataDir);
+    if (
+      diskCache &&
+      diskCache.lsPath === lsPath &&
+      Number(diskCache.mtimeMs) === stat.mtimeMs &&
+      Number(diskCache.size) === stat.size &&
+      Array.isArray(diskCache.locales)
+    ) {
+      scan = {
+        found: Boolean(diskCache.supported && diskCache.locales.length >= 2),
+        locales: diskCache.locales.filter((c) => isValidHostLocaleCode(c)),
+      };
+    }
+  }
+
+  if (!scan) {
+    scan = scanEmbeddedOfficialI18nZip(lsPath);
+    if (paths?.pluginDataDir) {
+      writeOfficialMetaCacheSync(paths.pluginDataDir, {
+        version: 1,
+        lsPath,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        appVersion: cleanVersion,
+        supported: Boolean(scan.found),
+        locales: scan.locales || [],
+        scannedAtMs: Date.now(),
+      });
+    }
+  }
+
+  const supported = Boolean(scan.found && Array.isArray(scan.locales) && scan.locales.includes('zh-CN') && scan.locales.includes('en'));
+  const locales = supported ? buildLanguageMetaList(scan.locales).map((item) => item.code) : [];
+  const result = {
+    supported,
+    reason: supported ? 'ok' : (scan.error && scan.error !== 'ls_not_found' ? 'scan_error' : 'no_official_pack'),
+    appVersion: cleanVersion,
+    minAppVersion: MIN_OFFICIAL_I18N_APP_VERSION,
+    lsPath,
+    locales,
+    languages: supported ? buildLanguageMetaList(locales) : fallbackLanguages,
+    localeCount: locales.length,
+    legacyFallback: !supported,
+  };
+  cachedOfficialProbe = { cacheKey, result };
+  return result;
 }
 
 export function loadHostI18nBundle() {

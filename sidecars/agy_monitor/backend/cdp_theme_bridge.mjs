@@ -603,7 +603,9 @@ function buildNormalizedHudPayload(
       ? { composerDraft: themeVisual.composerDraft }
       : {}),
     ...normalizeAmbientConfig(themeVisual),
-    hostLanguage: themeVisual?.hostLanguage === 'en' ? 'en' : 'zh-CN',
+    hostLanguage: typeof themeVisual?.hostLanguage === 'string' && themeVisual.hostLanguage.trim()
+      ? themeVisual.hostLanguage.trim()
+      : 'zh-CN',
     liteMode: Boolean(themeVisual?.liteMode),
     display: disp,
   };
@@ -1408,7 +1410,9 @@ export function createCdpThemeBridge(
       }),
       ...(freshComposerDraft ? { composerDraft: freshComposerDraft } : {}),
       ...normalizeAmbientConfig(latestThemes),
-      hostLanguage: latestHostLanguage === 'en' ? 'en' : 'zh-CN',
+      hostLanguage: typeof latestHostLanguage === 'string' && latestHostLanguage.trim()
+        ? latestHostLanguage.trim()
+        : 'zh-CN',
       liteMode: latestLiteMode,
     };
 
@@ -1562,9 +1566,20 @@ export function createCdpThemeBridge(
     );
   };
 
+  const isNativeOfficialI18nActive = () => {
+    try {
+      const hb = readNativeHudHeartbeat(paths);
+      return Boolean(hb.hookAlive && (hb.officialI18nActive || hb.officialI18nCapable && hb.officialI18nSupported));
+    } catch {
+      return false;
+    }
+  };
+
+  const wantLegacyCdpI18n = () => latestHostLanguage === 'zh-CN' && !isNativeOfficialI18nActive();
+
   const applyCurrentHostLang = async () => {
     if (!hasOpenSessions()) return;
-    if (latestHostLanguage === 'zh-CN') {
+    if (wantLegacyCdpI18n()) {
       await applyHostI18nAll();
     } else {
       await restoreHostI18nAll();
@@ -1718,8 +1733,8 @@ export function createCdpThemeBridge(
           if (fresh.themes && typeof fresh.themes === 'object') {
             latestThemes = fresh.themes;
           }
-          if (fresh.hostLanguage === 'zh-CN' || fresh.hostLanguage === 'en') {
-            latestHostLanguage = fresh.hostLanguage;
+          if (typeof fresh.hostLanguage === 'string' && fresh.hostLanguage.trim()) {
+            latestHostLanguage = fresh.hostLanguage.trim();
           }
           if (typeof fresh.liteMode === 'boolean') {
             latestLiteMode = fresh.liteMode;
@@ -1750,14 +1765,14 @@ export function createCdpThemeBridge(
           isCdpMode ||
           needCss ||
           wantHud ||
-          (hasOpenSessions() && latestHostLanguage === 'zh-CN');
+          (hasOpenSessions() && wantLegacyCdpI18n());
         if (!stillWant) {
           clearInterval(retryTimer);
           retryTimer = null;
           return;
         }
         retryTickCount += 1;
-        const needI18n = latestHostLanguage === 'zh-CN';
+        const needI18n = wantLegacyCdpI18n();
         const needCdpHud = wantHud && !isNativeMainProcessAlive();
         if (!hasOpenSessions()) {
           // Avoid noisy reconnect loops every 2s when native main-process already handles HUD & wallpaper
@@ -1785,7 +1800,7 @@ export function createCdpThemeBridge(
             if (!canControlHost() || !latestThemes) return;
             const freshWantHud = wantDomHudFor(latestThemes);
             const freshNeedCss = wantCdpCssFor(latestThemes);
-            const freshNeedI18n = latestHostLanguage === 'zh-CN';
+            const freshNeedI18n = wantLegacyCdpI18n();
             const freshNeedCdpHud = freshWantHud && !isNativeMainProcessAlive();
             const lostMarkers = await probeSessionMarkers(freshNeedCss, freshNeedI18n, freshNeedCdpHud);
             if (!canControlHost() || !latestThemes) return;
@@ -1873,8 +1888,8 @@ export function createCdpThemeBridge(
       return getStatus(themes);
     }
     latestThemes = themes;
-    if (options.hostLanguage === 'zh-CN' || options.hostLanguage === 'en') {
-      latestHostLanguage = options.hostLanguage;
+    if (typeof options.hostLanguage === 'string' && options.hostLanguage.trim()) {
+      latestHostLanguage = options.hostLanguage.trim();
     }
     if (typeof options.liteMode === 'boolean') {
       latestLiteMode = options.liteMode;
@@ -1925,7 +1940,7 @@ export function createCdpThemeBridge(
     }
 
     const ok = await ensureConnected(port);
-    ensureLoops(isCdpMode || wantCdpCss || wantDomHud || (hasOpenSessions() && latestHostLanguage === 'zh-CN'));
+    ensureLoops(isCdpMode || wantCdpCss || wantDomHud || (hasOpenSessions() && wantLegacyCdpI18n()));
     if (!ok) {
       if (!wantDomHud && isHudInjected()) {
         await removeHudAll().catch(() => {});
@@ -1962,7 +1977,7 @@ export function createCdpThemeBridge(
   };
 
   const syncHostLanguage = async (language, themes = latestThemes || {}, options = {}) => {
-    latestHostLanguage = language === 'en' ? 'en' : 'zh-CN';
+    latestHostLanguage = typeof language === 'string' && language.trim() ? language.trim() : 'zh-CN';
     const nextLiteMode =
       typeof options?.liteMode === 'boolean'
         ? options.liteMode

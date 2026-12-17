@@ -84,11 +84,10 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     fs.mkdirSync(path.dirname(paths.nativeWallpaperCssFile), { recursive: true });
     fs.writeFileSync(paths.nativeWallpaperCssFile, 'body { background: red; }', 'utf8');
 
-    // Default prefs must start with antiBanLevel='medium' (zero-invasive: blocking accounts, host injection & proxy out of the box)
+    // Default prefs must start with antiBanLevel='medium' (zero-invasive: blocking accounts & host injection out of the box)
     const initPrefs = await storage.getPrefs();
     assert.equal(initPrefs.antiBanLevel, 'medium');
     assert.equal(initPrefs.antiBanMode, true);
-    assert.equal(initPrefs.proxy.enabled, false);
     const initThemes = await storage.getThemes();
     assert.equal(initThemes.hostThemeMode, 'backdrop');
     assert.equal(initThemes.hudInjectionMode, 'uia');
@@ -104,7 +103,7 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     fs.mkdirSync(path.dirname(existingPaths.userPrefsFile), { recursive: true });
     fs.writeFileSync(
       existingPaths.userPrefsFile,
-      JSON.stringify({ antiBanLevel: 'off', antiBanMode: false, proxy: { enabled: true, url: 'http://127.0.0.1:7897' } }),
+      JSON.stringify({ antiBanLevel: 'off', antiBanMode: false }),
       'utf8',
     );
     fs.writeFileSync(
@@ -117,7 +116,6 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     const preservedThemes = await existingStorage.getThemes();
     assert.equal(preservedPrefs.antiBanLevel, 'off');
     assert.equal(preservedPrefs.antiBanMode, false);
-    assert.equal(preservedPrefs.proxy.enabled, true);
     assert.equal(preservedThemes.hostThemeMode, 'inject');
     assert.equal(preservedThemes.hudInjectionMode, 'asar');
     assert.equal(preservedThemes.hudAutoReinject, true);
@@ -132,7 +130,6 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     assert.equal(enableRes.ok, true);
     assert.equal(enableRes.antiBanLevel, 'strict');
     assert.equal(enableRes.antiBanMode, true);
-    assert.equal(enableRes.proxy.enabled, false);
     assert.equal(enableRes.themeState.hostThemeMode, 'backdrop');
     assert.equal(enableRes.themeState.hudInjectionMode, 'uia');
     assert.equal(enableRes.themeState.hudAutoReinject, false);
@@ -151,8 +148,6 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     // Every risky route must be hard-blocked with HTTP 403 & blockedByAntiBan: true
     const blockedCalls = [
       ['POST /api/preferences/quota-query', { enabled: true }],
-      ['POST /api/preferences/proxy', { enabled: true, url: 'http://127.0.0.1:7897' }],
-      ['POST /api/proxy/test', { url: 'http://127.0.0.1:7897' }],
       ['POST /api/language', { language: 'zh-CN' }],
       ['POST /api/hud/native/action', { action: 'install' }],
       ['POST /api/theme/backdrop/action', { action: 'inject_sync', hostThemeMode: 'inject' }],
@@ -207,8 +202,8 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     const disableRes = await postAntiBan({ enabled: false });
     assert.equal(disableRes.ok, true);
     assert.equal(disableRes.antiBanMode, false);
-    const unlockedProxyRes = await routes.get('POST /api/preferences/proxy')({ enabled: false });
-    assert.equal(unlockedProxyRes.ok, true);
+    const unlockedLangRes = await routes.get('POST /api/language')({ language: 'en' });
+    assert.equal(unlockedLangRes.ok, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -393,17 +388,14 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
     const badRes = await postAntiBan({ level: 'unknown_tier' });
     assert.equal(badRes?.status, 400);
 
-    // 1. Level "high": blocks ONLY multi-account; keeps app.asar, proxy, host language, and active quota RPC!
-    await storage.updatePrefs({ proxy: { enabled: true, url: '' } });
+    // 1. Level "high": blocks ONLY multi-account; keeps app.asar, host language, and active quota RPC!
     const highRes = await postAntiBan({ level: 'high' });
     assert.equal(highRes.ok, true);
     assert.equal(highRes.antiBanMode, true);
     assert.equal(highRes.antiBanLevel, 'high');
     assert.equal(highRes.antiBanPolicy.blockAccounts, true);
     assert.equal(highRes.antiBanPolicy.blockHostInject, false);
-    assert.equal(highRes.antiBanPolicy.blockProxy, false);
     assert.equal(highRes.antiBanPolicy.blockActiveQuotaRpc, false);
-    assert.equal(highRes.proxy.enabled, true);
     assert.equal(highRes.quotaCompliance.passiveOnly, false);
     assert.equal((await inspectNativeHudState(paths)).state, 'installed');
 
@@ -411,28 +403,23 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
     assert.equal(accCaptureHigh?.status, 403);
     assert.equal(parseBody(accCaptureHigh)?.antiBanLevel, 'high');
 
-    const proxyHigh = await routes.get('POST /api/preferences/proxy')({ enabled: true, url: 'http://127.0.0.1:7897' });
-    assert.equal(proxyHigh.ok, true);
     const langHigh = await routes.get('POST /api/language')({ language: 'zh-CN' });
     assert.equal(langHigh.ok, true);
     const quotaHigh = await routes.get('POST /api/preferences/quota-query')({ enabled: true });
     assert.equal(quotaHigh.ok, true);
 
-    // 2. Level "medium": blocks accounts + host injection + proxy & restores stock app.asar, while keeping active quota RPC!
+    // 2. Level "medium": blocks accounts + host injection & restores stock app.asar, while keeping active quota RPC!
     const medRes = await postAntiBan({ level: 'medium' });
     assert.equal(medRes.ok, true);
     assert.equal(medRes.antiBanLevel, 'medium');
     assert.equal(medRes.antiBanPolicy.blockAccounts, true);
     assert.equal(medRes.antiBanPolicy.blockHostInject, true);
-    assert.equal(medRes.antiBanPolicy.blockProxy, true);
     assert.equal(medRes.antiBanPolicy.blockActiveQuotaRpc, false);
-    assert.equal(medRes.proxy.enabled, false);
     assert.equal(medRes.themeState.hostThemeMode, 'backdrop');
     assert.equal(medRes.themeState.hudInjectionMode, 'uia');
     assert.equal(medRes.quotaCompliance.passiveOnly, false);
     assert.equal((await inspectNativeHudState(paths)).state, 'stock');
 
-    assert.equal((await routes.get('POST /api/preferences/proxy')({ enabled: true }))?.status, 403);
     assert.equal((await routes.get('POST /api/language')({ language: 'zh-CN' }))?.status, 403);
     assert.equal((await routes.get('POST /api/hud/native/action')({ action: 'install' }))?.status, 403);
     assert.equal((await routes.get('POST /api/accounts/switch')({ accountId: 'acc_1' }))?.status, 403);
@@ -450,7 +437,7 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
     assert.equal(quotaStrict?.status, 403);
     assert.equal(parseBody(quotaStrict)?.antiBanLevel, 'strict');
 
-    // 4. Native hook respects "high" (does NOT suppress proxy/debug port) vs "medium" (suppresses!)
+    // 4. Native hook respects "high" (enables debug port, never injects removed TUN proxy) vs "medium" (suppresses!)
     const hookHome = path.join(tmpDir, 'hook-high-home');
     const pluginDir = path.join(hookHome, '.gemini', 'config', 'plugins', 'agy-monitor');
     const prefsDir = path.join(hookHome, '.gemini', 'antigravity', 'plugin_data', 'agy-monitor');
@@ -462,7 +449,6 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
       JSON.stringify({
         antiBanLevel: 'high',
         antiBanMode: true,
-        proxy: { enabled: true, url: 'http://127.0.0.1:7897', bypass: 'localhost,127.0.0.1,::1', forceHttp1: false },
       }),
       'utf8',
     );
@@ -488,10 +474,9 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
               },
               BrowserWindow: { getAllWindows: () => [] },
               ipcMain: { on: () => {} },
-              session: { defaultSession: { setProxy: () => Promise.resolve() } },
+              session: { defaultSession: { webRequest: { onBeforeRequest: () => {} } } },
             };
           }
-          if (mod === 'child_process') return { execFileSync: () => '' };
           throw new Error(`Unexpected require: ${mod}`);
         },
         module: { exports: {} },
@@ -507,8 +492,9 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
       },
       { filename: 'agy-monitor-hud-main-high.js' },
     );
-    assert.equal(fakeEnv.HTTP_PROXY, 'http://127.0.0.1:7897');
-    assert.ok(switches.some(([k]) => k === 'proxy-server'));
+    assert.equal(fakeEnv.HTTP_PROXY, undefined);
+    assert.ok(switches.some(([k]) => k === 'remote-debugging-port'));
+    assert.ok(!switches.some(([k]) => k === 'proxy-server'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -836,25 +822,22 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
 
     // 1. Switch to "off" and customize full-power settings
     await postAntiBan({ level: 'off' });
-    await routes.get('POST /api/preferences/proxy')({ enabled: true, url: 'http://127.0.0.1:7897' });
     await routes.get('POST /api/theme/backdrop/action')({ action: 'inject_sync', hostThemeMode: 'inject' });
     await routes.get('POST /api/hud/native/action')({ action: 'install' });
     await storage.saveThemes({ hudAutoReinject: true, backdropEnabled: true, hudEnabled: true });
     await routes.get('POST /api/language')({ language: 'zh-CN' });
     accountAutoSwitch = true;
 
-    // 2. Switch to "high" and configure distinct settings (e.g. proxy OFF, CDP theme, English UI)
+    // 2. Switch to "high" and configure distinct settings (e.g. CDP theme, English UI)
     const toHigh = await postAntiBan({ level: 'high' });
     assert.equal(toHigh.ok, true);
     assert.equal(accountAutoSwitch, false, 'high tier must disable account auto-switch');
-    await routes.get('POST /api/preferences/proxy')({ enabled: false });
     await storage.saveThemes({ hostThemeMode: 'cdp', hudInjectionMode: 'cdp', hudAutoReinject: false });
     await routes.get('POST /api/language')({ language: 'en' });
 
-    // 3. Switch to "medium" -> forces backdrop/uia/proxy=false & restores stock app.asar; customize backdropEnabled=false in medium
+    // 3. Switch to "medium" -> forces backdrop/uia & restores stock app.asar; customize backdropEnabled=false in medium
     const toMed = await postAntiBan({ level: 'medium' });
     assert.equal(toMed.ok, true);
-    assert.equal(toMed.proxy.enabled, false);
     assert.equal(toMed.themeState.hostThemeMode, 'backdrop');
     assert.equal(toMed.themeState.hudInjectionMode, 'uia');
     assert.equal((await inspectNativeHudState(paths)).state, 'stock');
@@ -866,11 +849,10 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     assert.equal(toStrict.ok, true);
     assert.equal(toStrict.quotaCompliance.passiveOnly, true);
 
-    // 5. Switch back to "high" -> MUST restore high's exact settings (cdp + proxy=false + en + quotaQueryEnabled=true)
+    // 5. Switch back to "high" -> MUST restore high's exact settings (cdp + en + quotaQueryEnabled=true)
     const backHigh = await postAntiBan({ level: 'high' });
     assert.equal(backHigh.ok, true);
     assert.equal(backHigh.restoredProfile, true);
-    assert.equal(backHigh.proxy.enabled, false);
     assert.equal(backHigh.themeState.hostThemeMode, 'cdp');
     assert.equal(backHigh.themeState.hudInjectionMode, 'cdp');
     assert.equal(backHigh.themeState.hudAutoReinject, false);
@@ -878,12 +860,10 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     assert.equal(backHigh.quotaQueryEnabled, true);
     assert.equal(accountAutoSwitch, false);
 
-    // 6. Switch back to "off" -> MUST restore off's exact settings (inject + asar + proxy=true + zh-CN + autoSwitch=true + app.asar reinstalled!)
+    // 6. Switch back to "off" -> MUST restore off's exact settings (inject + asar + zh-CN + autoSwitch=true + app.asar reinstalled!)
     const backOff = await postAntiBan({ level: 'off' });
     assert.equal(backOff.ok, true);
     assert.equal(backOff.restoredProfile, true);
-    assert.equal(backOff.proxy.enabled, true);
-    assert.equal(backOff.proxy.url, 'http://127.0.0.1:7897');
     assert.equal(backOff.themeState.hostThemeMode, 'inject');
     assert.equal(backOff.themeState.hudInjectionMode, 'asar');
     assert.equal(backOff.themeState.hudAutoReinject, true);
@@ -901,7 +881,6 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     assert.equal(backMed.themeState.hostThemeMode, 'backdrop');
     assert.equal(backMed.themeState.hudInjectionMode, 'uia');
     assert.equal(backMed.quotaQueryEnabled, false);
-    assert.equal(backMed.proxy.enabled, false);
     assert.equal((await inspectNativeHudState(paths)).state, 'stock');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

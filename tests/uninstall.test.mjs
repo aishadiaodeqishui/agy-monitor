@@ -220,7 +220,6 @@ test('POST /api/plugin/uninstall enforces confirm=true, resets stored switches, 
 
   const prefsAfter = await storage.getPrefs();
   assert.equal(prefsAfter.antiBanLevel, 'medium');
-  assert.equal(prefsAfter.proxy.enabled, false);
   assert.equal(prefsAfter.memoryGuard.hostSlim.enabled, false);
 
   const themesAfter = await storage.getThemes();

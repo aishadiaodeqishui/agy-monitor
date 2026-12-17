@@ -13,6 +13,16 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.3",
+    date: "2026-12-17",
+    title: "主窗口官方 15 语种免解包无损热切（旧版自动兼容降级）& 正式移除免 TUN 代理",
+    items: [
+      "【官方语言包免解包安全加载与免重启热切（原生 HUD v2.7.0）】利用 Antigravity 客户端内置的官方 `i18n/*.json` 词库（6957 条官方文案），通过 Electron `session.defaultSession.webRequest.onBeforeRequest` 仅针对本地 Hub 窗口定向加载目标语言包并同步 `document.documentElement.lang` 与 `chrome.i18n.getUILanguage()`；不解包 `app.asar`、不抽盘 10MB 静态资源、不魔改 15MB 压缩 `main.js`，跨平台通用且切语言免重启热刷新生效。",
+      "【支持全部 15 种官方语言 + 版本/语言包自动检测降级】流式扫描 `language_server` 内嵌 ZIP 目录（过滤伪语种 `en-XA` 并缓存结果），「美化 → 主窗口语言」开放简体中文、繁體中文、English、日本語、한국어、Français、Deutsch、Español、Italiano、Português (BR)、Русский、Tiếng Việt、Bahasa Indonesia、ไทย、Türkçe 共 15 种官方语言；若客户端版本未达标或未检测到官方语言包，自动无缝保持旧版 DOM 汉化引擎不变。",
+      "【移除「免 TUN 代理」功能】鉴于官方 Antigravity 已原生支持系统代理，完整清理「其他」页免 TUN 代理卡片、防封代理标签、相关路由与主进程代理环境变量/`--proxy-server`/`setProxy` 注入逻辑，并保留底层系统代理读取工具确保账号与 Gemini 网络体检正常运作。",
+    ],
+  },
+  {
     version: "1.6.2",
     date: "2026-12-13",
     title: "「SSD 护盘防写爆」四层纵深防护（拦截行数管道/超长单行、16MB 顺序日志上限、实时写爆预警与旧日志一键清理）",

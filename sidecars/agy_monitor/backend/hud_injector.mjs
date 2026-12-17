@@ -12,6 +12,8 @@ import {
   buildHostI18nSelfContainedScript,
   clearHostI18nCache,
   HOST_I18N_VERSION,
+  MIN_OFFICIAL_I18N_APP_VERSION,
+  OFFICIAL_I18N_META_FILENAME,
 } from './host_i18n.mjs';
 import { detectWindowsHostEnv, resolveWindowsHostDirs } from './wsl_bridge.mjs';
 import { getDevToolsActivePortCandidates } from './platform_caps.mjs';
@@ -49,7 +51,7 @@ function loadRawFs() {
 
 const { fs, fsp } = loadRawFs();
 
-export const NATIVE_HUD_VERSION = '2.6.5';
+export const NATIVE_HUD_VERSION = '2.7.0';
 export const NATIVE_HUD_HEARTBEAT_TTL_MS = 14_000;
 export const HOST_WALLPAPER_STYLE_ID = 'agy-monitor-cdp-theme';
 export const HOST_COMPOSER_STYLE_ID = 'agy-monitor-composer-style';
@@ -1151,12 +1153,12 @@ export function readNativeHudHeartbeat(paths = {}, nowMs = Date.now()) {
     version: '',
     pid: 0,
     activeConvId: '',
-    proxyActive: false,
-    proxyEnabled: true,
-    proxyDisplayUrl: '',
-    proxySpecKey: '',
-    proxyStartupSpecKey: '',
-    proxyForceHttp1: false,
+    officialI18nCapable: false,
+    officialI18nSupported: false,
+    officialI18nActive: false,
+    officialI18nLocale: '',
+    officialI18nLocalesCount: 0,
+    i18nMode: '',
     hostSlimActive: false,
     hostSlimStartupKey: 'off',
     updatedAtMs: 0,
@@ -1179,7 +1181,10 @@ export function readNativeHudHeartbeat(paths = {}, nowMs = Date.now()) {
     const hookAlive = ageMs <= NATIVE_HUD_HEARTBEAT_TTL_MS;
     const alive = hookAlive && mountedCount > 0;
     const wallpaperAlive = hookAlive && wallpaperCount > 0;
-    const i18nAlive = hookAlive && i18nCount > 0;
+    const officialI18nCapable = Boolean(hookAlive && raw?.officialI18nCapable);
+    const officialI18nSupported = Boolean(hookAlive && raw?.officialI18nSupported);
+    const officialI18nActive = Boolean(hookAlive && raw?.officialI18nActive);
+    const i18nAlive = hookAlive && (i18nCount > 0 || officialI18nActive);
     return {
       alive,
       hookAlive,
@@ -1191,12 +1196,12 @@ export function readNativeHudHeartbeat(paths = {}, nowMs = Date.now()) {
       version: String(raw?.version || ''),
       pid: Number(raw?.pid || 0),
       activeConvId: String(raw?.activeConvId || ''),
-      proxyActive: Boolean(hookAlive && raw?.proxyActive),
-      proxyEnabled: typeof raw?.proxyEnabled === 'boolean' ? raw.proxyEnabled : true,
-      proxyDisplayUrl: String(raw?.proxyDisplayUrl || ''),
-      proxySpecKey: String(raw?.proxySpecKey || ''),
-      proxyStartupSpecKey: String(raw?.proxyStartupSpecKey || ''),
-      proxyForceHttp1: Boolean(raw?.proxyForceHttp1),
+      officialI18nCapable,
+      officialI18nSupported,
+      officialI18nActive,
+      officialI18nLocale: officialI18nActive ? String(raw?.officialI18nLocale || '') : '',
+      officialI18nLocalesCount: Math.max(0, Number(raw?.officialI18nLocalesCount || 0)),
+      i18nMode: String(raw?.i18nMode || ''),
       hostSlimActive: Boolean(hookAlive && raw?.hostSlimActive),
       hostSlimStartupKey: String(raw?.hostSlimStartupKey || 'off'),
       updatedAtMs,
@@ -5807,7 +5812,7 @@ ${getEmbeddedAmbientEngineSource()}
         liteMode: Boolean(d.liteMode),
         running: d.agentState === 'running',
         isLight: host.getAttribute('data-theme') === 'light',
-        lang: d.hostLanguage === 'en' ? 'en' : 'zh-CN'
+        lang: /^zh(?:-|$)/i.test(String(d.hostLanguage || 'zh-CN')) ? 'zh-CN' : 'en'
       };
       if (typeof d.ambientEffect === 'string') upd.ambientEffect = d.ambientEffect;
       if (typeof d.ambientIntensity === 'number') upd.ambientIntensity = d.ambientIntensity;
@@ -5959,10 +5964,11 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   module.exports = { version: ${JSON.stringify(NATIVE_HUD_VERSION)} };
 } else {
   globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__ = true;
-  const { execFileSync } = require('child_process');
   const fs = require('fs');
   const os = require('os');
   const path = require('path');
+  let rawFs = fs;
+  try { rawFs = require('original-fs'); } catch {}
 
   const VERSION = ${JSON.stringify(NATIVE_HUD_VERSION)};
   const PLUGIN_DATA_DIR =
@@ -5978,6 +5984,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   const USER_PREFS_FILE = path.join(PLUGIN_DATA_DIR, 'user_prefs.json');
   const ACTIVE_VIEW_FILE = path.join(PLUGIN_DATA_DIR, 'hud_active_view.json');
   const STATUS_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_status.json');
+  const OFFICIAL_I18N_META_FILE = path.join(PLUGIN_DATA_DIR, ${JSON.stringify(OFFICIAL_I18N_META_FILENAME)});
   const LIVE_RENDERER_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_renderer.js');
   const LIVE_WALLPAPER_ENGINE_FILE = path.join(PLUGIN_DATA_DIR, 'native_wallpaper_engine.js');
   const LIVE_WALLPAPER_CSS_FILE = path.join(PLUGIN_DATA_DIR, 'native_wallpaper.css');
@@ -5986,6 +5993,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   const LIVE_HOST_I18N_FILE = path.join(PLUGIN_DATA_DIR, 'native_host_i18n.js');
   const GUIDE_DATA_URI_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_guide.txt');
   const HOST_I18N_VER = ${JSON.stringify(HOST_I18N_VERSION)};
+  const MIN_OFFICIAL_I18N_VER = ${JSON.stringify(MIN_OFFICIAL_I18N_APP_VERSION)};
 
   function isPluginInstalled() {
     if (process.env.AGY_MONITOR_ALLOW_UNINSTALLED_HOOK === '1') return true;
@@ -5998,12 +6006,10 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
 
   function cleanupStaleAsarFiles() {
     try {
-      let rawFs = fs;
-      try { rawFs = require('original-fs'); } catch {}
       const resDir = typeof process.resourcesPath === 'string' ? process.resourcesPath : '';
       if (!resDir || !rawFs.existsSync(resDir)) return;
       for (const name of rawFs.readdirSync(resDir)) {
-        if (/^app\.asar\.agy_(?:stale|tmp)(?:\..+)?$/i.test(name)) {
+        if (/^app\\.asar\\.agy_(?:stale|tmp)(?:\\..+)?$/i.test(name)) {
           try { rawFs.unlinkSync(path.join(resDir, name)); } catch {}
         }
       }
@@ -6027,183 +6033,18 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     }
   }
 
-  // ---- Standalone TUN-Free Proxy Helpers (runs before app.whenReady & language_server spawn) ----
-  const ALLOWED_PROXY_PROTOS = new Set(['http:', 'https:', 'socks5:', 'socks5h:']);
-  const UNSAFE_PROXY_RE = /[\\r\\n\\t\\0"'\\x60<>;|&\\s]/;
-
-  function normalizeProxyUrlInline(raw) {
-    const input = typeof raw === 'string' ? raw.trim() : '';
-    if (!input || input.length > 512 || UNSAFE_PROXY_RE.test(input)) return null;
-    let candidate = input;
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(candidate)) {
-      if (/^(?:\\[[0-9a-fA-F:]+\\]|[^/\\s:]+):\\d{1,5}$/.test(candidate)) {
-        candidate = 'http://' + candidate;
-      } else {
-        return null;
-      }
-    }
+  function atomicWriteJsonSafe(filePath, obj) {
     try {
-      const u = new URL(candidate);
-      const proto = String(u.protocol || '').toLowerCase();
-      if (!ALLOWED_PROXY_PROTOS.has(proto) || !u.hostname) return null;
-      if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return null;
-      const defaultPort = proto === 'https:' ? 443 : proto === 'http:' ? 80 : 1080;
-      const port = u.port ? Number(u.port) : defaultPort;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-      const host = u.hostname.includes(':') && !u.hostname.startsWith('[')
-        ? '[' + u.hostname + ']:' + port
-        : u.hostname + ':' + port;
-      const hasAuth = Boolean(u.username || u.password);
-      const authPrefix = hasAuth ? u.username + (u.password ? ':' + u.password : '') + '@' : '';
-      let username = '';
-      let password = '';
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const tmp = filePath + '.tmp.' + process.pid + '.' + Date.now();
+      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
       try {
-        username = u.username ? decodeURIComponent(u.username) : '';
-        password = u.password ? decodeURIComponent(u.password) : '';
+        fs.renameSync(tmp, filePath);
       } catch {
-        username = u.username || '';
-        password = u.password || '';
+        fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
       }
-      const chromiumProto = proto === 'socks5h:' ? 'socks5:' : proto;
-      return {
-        url: proto + '//' + authPrefix + host,
-        displayUrl: proto + '//' + (hasAuth ? '***@' : '') + host,
-        chromiumServer: chromiumProto + '//' + host,
-        username,
-        password,
-        hasAuth,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  function normalizeProxyBypassInline(raw) {
-    const seen = new Set();
-    const list = [];
-    const push = (t) => {
-      const c = String(t || '').trim().replace(/^\\[(::1)\\]$/, '$1');
-      if (!c || c.length > 160 || UNSAFE_PROXY_RE.test(c)) return;
-      const k = c.toLowerCase();
-      if (seen.has(k)) return;
-      seen.add(k);
-      list.push(c);
-    };
-    push('localhost');
-    push('127.0.0.1');
-    push('::1');
-    if (typeof raw === 'string' && raw.trim()) {
-      for (const p of raw.split(/[,;\\s]+/)) push(p);
-    }
-    const bypassCsv = list.slice(0, 64).join(',');
-    const chromiumBypass = list.slice(0, 64).map((e) => (e === '::1' ? '[::1]' : e)).join(';');
-    return { bypassCsv, chromiumBypass };
-  }
-
-  let cachedSysProxy = '';
-  let cachedSysProxyAt = 0;
-  function detectSystemProxyInline(force) {
-    const now = Date.now();
-    if (!force && cachedSysProxyAt > 0 && now - cachedSysProxyAt < 10000) {
-      return cachedSysProxy;
-    }
-    let found = '';
-    const injectedSelf = String(process.env.AGY_MONITOR_INJECTED_PROXY || '').trim();
-    const envKeys = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
-    for (const k of envKeys) {
-      const v = typeof process.env[k] === 'string' ? process.env[k].trim() : '';
-      if (!v || (injectedSelf && v === injectedSelf)) continue;
-      const p = normalizeProxyUrlInline(v);
-      if (p) { found = p.url; break; }
-    }
-    if (!found && process.platform === 'win32') {
-      try {
-        const out = execFileSync(
-          'reg.exe',
-          ['query', 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings'],
-          { encoding: 'utf8', timeout: 1200, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
-        );
-        const en = /^\\s*ProxyEnable\\s+REG_DWORD\\s+0x([0-9a-fA-F]+)/m.exec(out);
-        if (en && parseInt(en[1], 16) === 1) {
-          const sv = /^\\s*ProxyServer\\s+REG_SZ\\s+(.+)$/m.exec(out);
-          const rawVal = sv && sv[1] ? sv[1].trim() : '';
-          if (rawVal) {
-            if (!rawVal.includes('=')) {
-              const p = normalizeProxyUrlInline(rawVal);
-              if (p) found = p.url;
-            } else {
-              const map = new Map();
-              for (const seg of rawVal.split(';')) {
-                const idx = seg.indexOf('=');
-                if (idx > 0) map.set(seg.slice(0, idx).trim().toLowerCase(), seg.slice(idx + 1).trim());
-              }
-              for (const pair of [['https', 'http://'], ['http', 'http://'], ['socks', 'socks5://'], ['socks5', 'socks5://']]) {
-                const val = map.get(pair[0]);
-                if (!val) continue;
-                const cand = /^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(val) ? val : pair[1] + val;
-                const p = normalizeProxyUrlInline(cand);
-                if (p) { found = p.url; break; }
-              }
-            }
-          }
-        }
-      } catch {}
-    } else if (!found && process.platform === 'darwin') {
-      try {
-        const out = execFileSync('scutil', ['--proxy'], {
-          encoding: 'utf8',
-          timeout: 1200,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        });
-        const readVal = (k) => {
-          const m = new RegExp('^\\\\s*' + k + '\\\\s*:\\\\s*(.+)$', 'm').exec(out);
-          return m ? m[1].trim() : '';
-        };
-        if (readVal('HTTPSEnable') === '1' && readVal('HTTPSProxy') && readVal('HTTPSPort')) {
-          const p = normalizeProxyUrlInline('http://' + readVal('HTTPSProxy') + ':' + readVal('HTTPSPort'));
-          if (p) found = p.url;
-        } else if (readVal('HTTPEnable') === '1' && readVal('HTTPProxy') && readVal('HTTPPort')) {
-          const p = normalizeProxyUrlInline('http://' + readVal('HTTPProxy') + ':' + readVal('HTTPPort'));
-          if (p) found = p.url;
-        } else if (readVal('SOCKSEnable') === '1' && readVal('SOCKSProxy') && readVal('SOCKSPort')) {
-          const p = normalizeProxyUrlInline('socks5://' + readVal('SOCKSProxy') + ':' + readVal('SOCKSPort'));
-          if (p) found = p.url;
-        }
-      } catch {}
-    }
-    cachedSysProxy = found;
-    cachedSysProxyAt = now;
-    return found;
-  }
-
-  function resolveProxySpecInline(rawProxy, forceSysDetect) {
-    const cfg = rawProxy && typeof rawProxy === 'object' ? rawProxy : {};
-    const enabled = typeof cfg.enabled === 'boolean' ? cfg.enabled : true;
-    const forceHttp1 = cfg.forceHttp1 === true;
-    const { bypassCsv, chromiumBypass } = normalizeProxyBypassInline(cfg.bypass);
-    let parsed = null;
-    if (enabled) {
-      if (typeof cfg.url === 'string' && cfg.url.trim()) {
-        parsed = normalizeProxyUrlInline(cfg.url);
-      } else {
-        const sysUrl = detectSystemProxyInline(forceSysDetect);
-        if (sysUrl) parsed = normalizeProxyUrlInline(sysUrl);
-      }
-    }
-    const url = parsed ? parsed.url : '';
-    const specKey = enabled && url ? url + '|' + bypassCsv + '|' + (forceHttp1 ? 'h1' : 'h2') : 'direct';
-    return {
-      enabled,
-      url,
-      displayUrl: parsed ? parsed.displayUrl : '',
-      chromiumServer: parsed ? parsed.chromiumServer : '',
-      username: parsed ? parsed.username : '',
-      password: parsed ? parsed.password : '',
-      bypassCsv,
-      chromiumBypass,
-      forceHttp1,
-      specKey,
-    };
+    } catch {}
   }
 
   function isHostInjectBlockedByAntiBan(p) {
@@ -6226,14 +6067,231 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     return false;
   }
 
+  // ---- Official Built-in Language Pack Detection (zero-extraction, auto-fallback to legacy DOM) ----
+  const SAFE_LOCALE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
+  const PSEUDO_LOCALE_SET = new Set(['en-XA']);
+
+  function parseSemverInline(raw) {
+    const m = /(\\d+)\\.(\\d+)(?:\\.(\\d+))?/.exec(String(raw || '').trim());
+    if (!m) return null;
+    return [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0];
+  }
+
+  function compareSemverInline(a, b) {
+    const pa = parseSemverInline(a);
+    const pb = parseSemverInline(b);
+    if (!pa || !pb) return 0;
+    for (let i = 0; i < 3; i += 1) {
+      if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function normalizeLocaleCodeInline(raw) {
+    if (typeof raw !== 'string') return 'zh-CN';
+    const clean = raw.trim();
+    if (!clean || PSEUDO_LOCALE_SET.has(clean) || !SAFE_LOCALE_RE.test(clean)) return 'zh-CN';
+    return clean;
+  }
+
+  function resolveLsBinaryPathInline() {
+    if (typeof process.env.AGY_MONITOR_LS_PATH === 'string') {
+      return process.env.AGY_MONITOR_LS_PATH.trim();
+    }
+    const resDir = typeof process.resourcesPath === 'string' ? process.resourcesPath : '';
+    if (!resDir) return '';
+    const primary = path.join(resDir, 'bin', process.platform === 'win32' ? 'language_server.exe' : 'language_server');
+    const secondary = path.join(resDir, 'bin', process.platform === 'win32' ? 'language_server' : 'language_server.exe');
+    try { if (rawFs.existsSync(primary)) return primary; } catch {}
+    try { if (rawFs.existsSync(secondary)) return secondary; } catch {}
+    return '';
+  }
+
+  function scanLsEmbeddedLocalesInline(lsPath) {
+    let fd = -1;
+    try {
+      const st = rawFs.statSync(lsPath);
+      if (!st.isFile() || st.size < 64) return { supported: false, locales: [], mtimeMs: 0, size: 0 };
+      const chunkSize = Math.min(4 * 1024 * 1024, st.size);
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const sig4 = Buffer.allocUnsafe(4);
+      const eocd = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+      fd = rawFs.openSync(lsPath, 'r');
+      let pos = 0;
+      let best = [];
+      while (pos < st.size) {
+        const toRead = Math.min(buf.length, st.size - pos);
+        const n = rawFs.readSync(fd, buf, 0, toRead, pos);
+        if (n <= 0) break;
+        const view = n === buf.length ? buf : buf.subarray(0, n);
+        let idx = 0;
+        while ((idx = view.indexOf(eocd, idx)) >= 0) {
+          if (idx + 22 <= n) {
+            const entries = view.readUInt16LE(idx + 10);
+            const cdSize = view.readUInt32LE(idx + 12);
+            const cdOff = view.readUInt32LE(idx + 16);
+            const zipStart = pos + idx - cdSize - cdOff;
+            if (
+              entries > 0 &&
+              entries <= 50000 &&
+              cdSize >= 46 &&
+              cdSize <= 32 * 1024 * 1024 &&
+              zipStart >= 0 &&
+              zipStart + cdOff + cdSize <= st.size
+            ) {
+              const sr = rawFs.readSync(fd, sig4, 0, 4, zipStart);
+              if (sr === 4 && sig4[0] === 0x50 && sig4[1] === 0x4b && (sig4[2] === 0x03 || sig4[2] === 0x05)) {
+                const cd = Buffer.allocUnsafe(cdSize);
+                if (rawFs.readSync(fd, cd, 0, cdSize, zipStart + cdOff) === cdSize) {
+                  let o = 0;
+                  let hasMainJs = false;
+                  const found = new Set();
+                  for (let i = 0; i < entries && o + 46 <= cdSize; i += 1) {
+                    if (cd.readUInt32LE(o) !== 0x02014b50) break;
+                    const nLen = cd.readUInt16LE(o + 28);
+                    const eLen = cd.readUInt16LE(o + 30);
+                    const cLen = cd.readUInt16LE(o + 32);
+                    if (o + 46 + nLen > cdSize) break;
+                    const name = cd.toString('utf8', o + 46, o + 46 + nLen);
+                    if (name === 'main.js') {
+                      hasMainJs = true;
+                    } else {
+                      const m = /^i18n\\/([A-Za-z0-9_-]+)\\.json$/.exec(name);
+                      if (m && SAFE_LOCALE_RE.test(m[1]) && !PSEUDO_LOCALE_SET.has(m[1])) {
+                        found.add(m[1]);
+                      }
+                    }
+                    o += 46 + nLen + eLen + cLen;
+                  }
+                  if (hasMainJs && found.has('en') && found.has('zh-CN') && found.size >= best.length) {
+                    best = Array.from(found);
+                  }
+                }
+              }
+            }
+          }
+          idx += 4;
+        }
+        if (pos + n >= st.size) break;
+        pos += Math.max(1, n - 21);
+      }
+      return {
+        supported: best.length >= 2,
+        locales: best,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+      };
+    } catch {
+      return { supported: false, locales: [], mtimeMs: 0, size: 0 };
+    } finally {
+      if (fd >= 0) {
+        try { rawFs.closeSync(fd); } catch {}
+      }
+    }
+  }
+
+  let cachedOfficialPackKey = '';
+  let cachedOfficialPack = { supported: false, locales: [], localeSet: new Set() };
+
+  function detectOfficialI18nPack(appVer) {
+    if (appVer && parseSemverInline(appVer) && compareSemverInline(appVer, MIN_OFFICIAL_I18N_VER) < 0) {
+      return { supported: false, locales: [], localeSet: new Set() };
+    }
+    const lsPath = resolveLsBinaryPathInline();
+    if (!lsPath) {
+      return { supported: false, locales: [], localeSet: new Set() };
+    }
+    let st = null;
+    try {
+      st = rawFs.statSync(lsPath);
+      if (!st.isFile()) return { supported: false, locales: [], localeSet: new Set() };
+    } catch {
+      return { supported: false, locales: [], localeSet: new Set() };
+    }
+    const key = lsPath + '|' + st.mtimeMs + '|' + st.size + '|' + String(appVer || '');
+    if (key === cachedOfficialPackKey) {
+      return cachedOfficialPack;
+    }
+    const diskMeta = readJsonSafe(OFFICIAL_I18N_META_FILE, null);
+    let locales = null;
+    let supported = false;
+    if (
+      diskMeta &&
+      diskMeta.lsPath === lsPath &&
+      Number(diskMeta.mtimeMs) === st.mtimeMs &&
+      Number(diskMeta.size) === st.size &&
+      Array.isArray(diskMeta.locales)
+    ) {
+      locales = diskMeta.locales.filter((c) => typeof c === 'string' && SAFE_LOCALE_RE.test(c) && !PSEUDO_LOCALE_SET.has(c));
+      supported = Boolean(diskMeta.supported && locales.includes('en') && locales.includes('zh-CN'));
+    } else {
+      const scan = scanLsEmbeddedLocalesInline(lsPath);
+      locales = scan.locales;
+      supported = Boolean(scan.supported && locales.includes('en') && locales.includes('zh-CN'));
+      atomicWriteJsonSafe(OFFICIAL_I18N_META_FILE, {
+        version: 1,
+        lsPath,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        appVersion: String(appVer || ''),
+        supported,
+        locales,
+        scannedAtMs: Date.now(),
+      });
+    }
+    cachedOfficialPackKey = key;
+    cachedOfficialPack = {
+      supported,
+      locales: supported ? locales : [],
+      localeSet: new Set(supported ? locales : []),
+    };
+    return cachedOfficialPack;
+  }
+
+  function buildOfficialLocaleSyncExpr(locale) {
+    const locJson = JSON.stringify(locale);
+    return (
+      '(() => {' +
+      ' try {' +
+      '   var loc = ' + locJson + ';' +
+      '   var rtl = /^(ar|ckb|dv|he|iw|fa|nqo|ps|sd|ug|ur|yi|.*[-_](Adlm|Arab|Hebr|Nkoo|Rohg|Thaa))(?!.*[-_](Latn|Cyrl)($|-|_))($|-|_)/i.test(loc);' +
+      '   window.__agyOfficialLocale = loc;' +
+      '   if (document.documentElement) {' +
+      '     document.documentElement.lang = loc;' +
+      '     document.documentElement.dir = rtl ? "rtl" : "ltr";' +
+      '   }' +
+      '   var patchI18n = function(obj) {' +
+      '     if (!obj || typeof obj !== "object") return obj;' +
+      '     try { obj.getUILanguage = function() { return window.__agyOfficialLocale || loc; }; } catch (e) {}' +
+      '     return obj;' +
+      '   };' +
+      '   window.chrome = window.chrome || {};' +
+      '   if (window.chrome.i18n) patchI18n(window.chrome.i18n);' +
+      '   if (!window.__agyOfficialLocaleHooked) {' +
+      '     window.__agyOfficialLocaleHooked = true;' +
+      '     var curI18n = window.chrome.i18n;' +
+      '     try {' +
+      '       Object.defineProperty(window.chrome, "i18n", {' +
+      '         configurable: true,' +
+      '         enumerable: true,' +
+      '         get: function() { return curI18n; },' +
+      '         set: function(v) {' +
+      '           curI18n = patchI18n(v);' +
+      '           if (document.documentElement && window.__agyOfficialLocale) {' +
+      '             document.documentElement.lang = window.__agyOfficialLocale;' +
+      '           }' +
+      '         }' +
+      '       });' +
+      '     } catch (e) {}' +
+      '   }' +
+      '   return true;' +
+      ' } catch (e) { return false; }' +
+      '})()'
+    );
+  }
+
   const startupPrefs = readJsonSafe(USER_PREFS_FILE, {}) || {};
   const startupAntiBan = isHostInjectBlockedByAntiBan(startupPrefs);
-  const startupProxy = startupAntiBan
-    ? resolveProxySpecInline({ enabled: false }, false)
-    : resolveProxySpecInline(startupPrefs.proxy, true);
-  const STARTUP_PROXY_SPEC_KEY = startupProxy.specKey;
-  let lastAppliedSessionProxyKey = STARTUP_PROXY_SPEC_KEY;
-  let activeProxyAuth = { username: startupProxy.username || '', password: startupProxy.password || '' };
 
   function normalizeHostSlimInline(raw) {
     const src = raw && typeof raw === 'object' ? raw : {};
@@ -6273,30 +6331,14 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     } catch {}
   }
 
-  if (!startupAntiBan && startupProxy.enabled && startupProxy.url) {
-    try {
-      process.env.AGY_MONITOR_INJECTED_PROXY = startupProxy.url;
-      process.env.HTTP_PROXY = startupProxy.url;
-      process.env.HTTPS_PROXY = startupProxy.url;
-      process.env.ALL_PROXY = startupProxy.url;
-      process.env.http_proxy = startupProxy.url;
-      process.env.https_proxy = startupProxy.url;
-      process.env.all_proxy = startupProxy.url;
-      process.env.NO_PROXY = startupProxy.bypassCsv;
-      process.env.no_proxy = startupProxy.bypassCsv;
-      if (startupProxy.forceHttp1) {
-        const existingGodebug = String(process.env.GODEBUG || '').trim();
-        if (!/(?:^|,)http2client=0(?:,|$)/.test(existingGodebug)) {
-          process.env.GODEBUG = existingGodebug ? existingGodebug + ',http2client=0' : 'http2client=0';
-        }
-      }
-    } catch {}
-  }
-
   let electronMod = null;
+  let hostAppVersion = '';
   try {
     electronMod = require('electron');
     const { app } = electronMod;
+    if (app && typeof app.getVersion === 'function') {
+      try { hostAppVersion = String(app.getVersion() || '').trim(); } catch {}
+    }
     if (!startupAntiBan && app && typeof app.isReady === 'function' && !app.isReady()) {
       if (app.commandLine && !app.commandLine.hasSwitch('remote-debugging-port')) {
         app.commandLine.appendSwitch('remote-debugging-port', '0');
@@ -6327,30 +6369,18 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           app.commandLine.appendSwitch('js-flags', parts.join(' '));
         }
       }
-      if (startupProxy.enabled && startupProxy.chromiumServer && app.commandLine) {
-        if (!app.commandLine.hasSwitch('proxy-server')) {
-          app.commandLine.appendSwitch('proxy-server', startupProxy.chromiumServer);
-        }
-        if (!app.commandLine.hasSwitch('proxy-bypass-list')) {
-          app.commandLine.appendSwitch('proxy-bypass-list', startupProxy.chromiumBypass);
-        }
-      }
     }
   } catch {}
 
-  function atomicWriteJsonSafe(filePath, obj) {
-    try {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      const tmp = filePath + '.tmp.' + process.pid + '.' + Date.now();
-      fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
-      try {
-        fs.renameSync(tmp, filePath);
-      } catch {
-        fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), 'utf8');
-        try { fs.unlinkSync(tmp); } catch {}
-      }
-    } catch {}
-  }
+  const startupOfficialPack = detectOfficialI18nPack(hostAppVersion);
+  const startupDesiredLocale = normalizeLocaleCodeInline(startupPrefs.language);
+  let activeOfficialI18n = Boolean(
+    !startupAntiBan &&
+    startupOfficialPack.supported &&
+    startupOfficialPack.localeSet.has(startupDesiredLocale),
+  );
+  let activeOfficialLocale = activeOfficialI18n ? startupDesiredLocale : '';
+  let officialI18nInterceptorInstalled = false;
 
   let cachedRendererSrc = '';
   let cachedRendererTag = '';
@@ -6544,6 +6574,8 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   const wcOwnedWallpaper = new WeakSet();
   const wcAppliedI18nTag = new WeakMap();
   const wcOwnedI18n = new WeakSet();
+  const wcAppliedOfficialLocale = new WeakMap();
+  const wcOfficialReloadAt = new WeakMap();
   let lastViewSig = '';
   let lastStatusWriteAt = 0;
   let syncInFlight = false;
@@ -6552,6 +6584,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   let lastValidPrefs = {};
 
   function buildPayload() {
+    const officialPack = detectOfficialI18nPack(hostAppVersion);
     if (!isPluginInstalled()) {
       return {
         installed: false,
@@ -6559,19 +6592,10 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         payload: null,
         hostThemeMode: 'backdrop',
         wantNativeWallpaper: false,
-        wantHostI18n: false,
-        liveProxy: {
-          enabled: false,
-          url: '',
-          displayUrl: '',
-          chromiumServer: '',
-          username: '',
-          password: '',
-          bypassCsv: 'localhost,127.0.0.1,::1',
-          chromiumBypass: 'localhost;127.0.0.1;[::1]',
-          forceHttp1: false,
-          specKey: 'direct',
-        },
+        wantLegacyHostI18n: false,
+        officialPack,
+        officialI18nActive: false,
+        officialI18nLocale: '',
       };
     }
     const rawThemes = readJsonSafe(THEMES_FILE, null);
@@ -6592,22 +6616,16 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         payload: null,
         hostThemeMode: 'backdrop',
         wantNativeWallpaper: false,
-        wantHostI18n: false,
-        liveProxy: {
-          enabled: false,
-          url: '',
-          displayUrl: '',
-          chromiumServer: '',
-          username: '',
-          password: '',
-          bypassCsv: 'localhost,127.0.0.1,::1',
-          chromiumBypass: 'localhost;127.0.0.1;[::1]',
-          forceHttp1: false,
-          specKey: 'direct',
-        },
+        wantLegacyHostI18n: false,
+        officialPack,
+        officialI18nActive: false,
+        officialI18nLocale: '',
       };
     }
-    const wantHostI18n = prefs.language !== 'en';
+    const desiredLocale = normalizeLocaleCodeInline(prefs.language);
+    const officialI18nActive = Boolean(officialPack.supported && officialPack.localeSet.has(desiredLocale));
+    const officialI18nLocale = officialI18nActive ? desiredLocale : '';
+    const wantLegacyHostI18n = !officialI18nActive && desiredLocale === 'zh-CN';
     const hudEnabled = themes.hudEnabled !== false;
     const mode = themes.hudInjectionMode || 'asar';
     const wantNative = hudEnabled && mode !== 'uia';
@@ -6670,7 +6688,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           : Boolean(ambientScopeConsole && ambientScopeHostWindow && ambientScopeComposer);
       const ambientComposerDecor = ambientScopeFullscreen ? true : ambientScopeComposer;
       const ambientInteractive = themes.ambientInteractive !== false;
-      const hostLanguage = prefs.language === 'en' ? 'en' : 'zh-CN';
+      const hostLanguage = desiredLocale;
       payload = {
         activeConvId: telemetry.activeConvId || '',
         percent: Number(telemetry.percent) || 0,
@@ -6712,17 +6730,63 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       };
     }
 
-    const liveProxy = resolveProxySpecInline(prefs.proxy, false);
-
     return {
       installed: true,
       wantNative,
       payload,
       hostThemeMode,
       wantNativeWallpaper,
-      wantHostI18n,
-      liveProxy,
+      wantLegacyHostI18n,
+      officialPack,
+      officialI18nActive,
+      officialI18nLocale,
     };
+  }
+
+  function installOfficialI18nInterceptor() {
+    if (officialI18nInterceptorInstalled) return;
+    try {
+      const ses = electronMod && electronMod.session && electronMod.session.defaultSession;
+      if (!ses || !ses.webRequest || typeof ses.webRequest.onBeforeRequest !== 'function') return;
+      officialI18nInterceptorInstalled = true;
+      ses.webRequest.onBeforeRequest(
+        {
+          urls: [
+            'https://127.0.0.1:*/*i18n/*.json*',
+            'https://localhost:*/*i18n/*.json*',
+            'http://127.0.0.1:*/*i18n/*.json*',
+            'http://localhost:*/*i18n/*.json*',
+          ],
+        },
+        (details, callback) => {
+          try {
+            if (!activeOfficialI18n || !activeOfficialLocale) {
+              return callback({});
+            }
+            if (
+              typeof details.webContentsId === 'number' &&
+              details.webContentsId > 0 &&
+              electronMod &&
+              electronMod.webContents &&
+              typeof electronMod.webContents.fromId === 'function'
+            ) {
+              const reqWc = electronMod.webContents.fromId(details.webContentsId);
+              if (reqWc && !isHubWebContents(reqWc)) {
+                return callback({});
+              }
+            }
+            const u = new URL(details.url);
+            const m = /^(.*\\/i18n\\/)([A-Za-z0-9_-]+)\\.json$/.exec(u.pathname);
+            if (!m) return callback({});
+            if (m[2] === activeOfficialLocale) return callback({});
+            const redirectURL = u.origin + m[1] + encodeURIComponent(activeOfficialLocale) + '.json' + u.search;
+            return callback({ redirectURL });
+          } catch {
+            return callback({});
+          }
+        },
+      );
+    } catch {}
   }
 
   async function syncAllContents(forceStatus) {
@@ -6732,27 +6796,19 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     }
     syncInFlight = true;
     try {
-      const { installed, wantNative, payload, hostThemeMode, wantNativeWallpaper, wantHostI18n, liveProxy } = buildPayload();
-      activeProxyAuth = { username: liveProxy.username || '', password: liveProxy.password || '' };
-      if (
-        liveProxy.specKey !== lastAppliedSessionProxyKey &&
-        electronMod &&
-        electronMod.session &&
-        electronMod.session.defaultSession &&
-        typeof electronMod.session.defaultSession.setProxy === 'function'
-      ) {
-        try {
-          if (liveProxy.enabled && liveProxy.chromiumServer) {
-            await electronMod.session.defaultSession.setProxy({
-              proxyRules: liveProxy.chromiumServer,
-              proxyBypassRules: liveProxy.chromiumBypass,
-            });
-          } else {
-            await electronMod.session.defaultSession.setProxy({ mode: 'system' });
-          }
-          lastAppliedSessionProxyKey = liveProxy.specKey;
-        } catch {}
-      }
+      const {
+        installed,
+        wantNative,
+        payload,
+        hostThemeMode,
+        wantNativeWallpaper,
+        wantLegacyHostI18n,
+        officialPack,
+        officialI18nActive,
+        officialI18nLocale,
+      } = buildPayload();
+      activeOfficialI18n = officialI18nActive;
+      activeOfficialLocale = officialI18nLocale;
       const rendererInfo = wantNative ? getRendererInfo() : { src: '', tag: '' };
       const rendererSrc = rendererInfo.src;
       const guideUri = wantNative ? getGuideDataUri() : '';
@@ -6768,7 +6824,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       const wpEngine = wantNativeWallpaper ? getWallpaperEngineInfo() : { src: '', tag: '' };
       const wpEngineSrc = wpEngine.src;
       const wpCss = wantNativeWallpaper ? getWallpaperCssInfo() : { cssText: '', cssTag: '' };
-      const hostI18n = wantHostI18n ? getHostI18nInfo() : { src: '', tag: '' };
+      const hostI18n = wantLegacyHostI18n ? getHostI18nInfo() : { src: '', tag: '' };
       const nowLoop = Date.now();
       let mountedCount = 0;
       let wallpaperCount = 0;
@@ -6914,44 +6970,99 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
             wcOwnedWallpaper.delete(wc);
           }
 
-          // 3. Persistent Host UI Chinese Localization (differential push by mtime:size tag; probe only when probeDue)
-          if (wantHostI18n && hostI18n.src) {
-            let needI18nApply = wcAppliedI18nTag.get(wc) !== hostI18n.tag;
-            if (!needI18nApply && probeDue) {
-              const i18nAlive = await wc
+          // 3. Host UI Localization (Official Language Pack preferred, automatic fallback to legacy DOM engine)
+          if (officialI18nActive && officialI18nLocale) {
+            if (wcOwnedI18n.has(wc)) {
+              await wc
                 .executeJavaScript(
-                  'Boolean(window.__agyHostI18nApplied && window.__agyMonitorHostI18n && window.__agyMonitorHostI18n.version === ' +
-                    JSON.stringify(HOST_I18N_VER) +
-                    ' && window.__agyMonitorHostI18n.isApplied())',
+                  ${JSON.stringify(buildHostI18nRestoreExpr())},
                   false,
                 )
-                .catch(() => false);
-              if (!i18nAlive) needI18nApply = true;
+                .catch(() => {});
+              wcAppliedI18nTag.delete(wc);
+              wcOwnedI18n.delete(wc);
             }
-            if (needI18nApply) {
-              const i18nExpr =
-                '(() => {' +
-                ' try { (0, eval)(' + JSON.stringify(hostI18n.src) + '); } catch (e) { return false; }' +
-                ' return Boolean(window.__agyHostI18nApplied);' +
-                '})()';
-              const applied = await wc.executeJavaScript(i18nExpr, false).catch(() => false);
-              if (applied) {
-                wcAppliedI18nTag.set(wc, hostI18n.tag);
-                wcOwnedI18n.add(wc);
-                i18nCount += 1;
+            const prevAppliedLoc = wcAppliedOfficialLocale.get(wc);
+            if (prevAppliedLoc && prevAppliedLoc !== officialI18nLocale) {
+              wcAppliedOfficialLocale.set(wc, officialI18nLocale);
+              const lastReload = wcOfficialReloadAt.get(wc) || 0;
+              if (nowLoop - lastReload >= 800) {
+                wcOfficialReloadAt.set(wc, nowLoop);
+                try {
+                  if (typeof wc.reloadIgnoringCache === 'function') {
+                    wc.reloadIgnoringCache();
+                  } else if (typeof wc.reload === 'function') {
+                    wc.reload();
+                  }
+                } catch {}
               }
             } else {
-              i18nCount += 1;
+              if (!prevAppliedLoc) {
+                wcAppliedOfficialLocale.set(wc, officialI18nLocale);
+              }
+              if (!prevAppliedLoc || probeDue) {
+                await wc
+                  .executeJavaScript(buildOfficialLocaleSyncExpr(officialI18nLocale), false)
+                  .catch(() => false);
+              }
             }
-          } else if (!installed || wcOwnedI18n.has(wc) || forceStatus) {
-            await wc
-              .executeJavaScript(
-                ${JSON.stringify(buildHostI18nRestoreExpr())},
-                false,
-              )
-              .catch(() => {});
-            wcAppliedI18nTag.delete(wc);
-            wcOwnedI18n.delete(wc);
+            i18nCount += 1;
+          } else {
+            if (wcAppliedOfficialLocale.has(wc)) {
+              const prevLoc = wcAppliedOfficialLocale.get(wc);
+              wcAppliedOfficialLocale.delete(wc);
+              if (prevLoc && prevLoc !== 'en' && !wantLegacyHostI18n) {
+                const lastReload = wcOfficialReloadAt.get(wc) || 0;
+                if (nowLoop - lastReload >= 800) {
+                  wcOfficialReloadAt.set(wc, nowLoop);
+                  try {
+                    if (typeof wc.reloadIgnoringCache === 'function') {
+                      wc.reloadIgnoringCache();
+                    } else if (typeof wc.reload === 'function') {
+                      wc.reload();
+                    }
+                  } catch {}
+                }
+              }
+            }
+            if (wantLegacyHostI18n && hostI18n.src) {
+              let needI18nApply = wcAppliedI18nTag.get(wc) !== hostI18n.tag;
+              if (!needI18nApply && probeDue) {
+                const i18nAlive = await wc
+                  .executeJavaScript(
+                    'Boolean(window.__agyHostI18nApplied && window.__agyMonitorHostI18n && window.__agyMonitorHostI18n.version === ' +
+                      JSON.stringify(HOST_I18N_VER) +
+                      ' && window.__agyMonitorHostI18n.isApplied())',
+                    false,
+                  )
+                  .catch(() => false);
+                if (!i18nAlive) needI18nApply = true;
+              }
+              if (needI18nApply) {
+                const i18nExpr =
+                  '(() => {' +
+                  ' try { (0, eval)(' + JSON.stringify(hostI18n.src) + '); } catch (e) { return false; }' +
+                  ' return Boolean(window.__agyHostI18nApplied);' +
+                  '})()';
+                const applied = await wc.executeJavaScript(i18nExpr, false).catch(() => false);
+                if (applied) {
+                  wcAppliedI18nTag.set(wc, hostI18n.tag);
+                  wcOwnedI18n.add(wc);
+                  i18nCount += 1;
+                }
+              } else {
+                i18nCount += 1;
+              }
+            } else if (!installed || wcOwnedI18n.has(wc) || forceStatus) {
+              await wc
+                .executeJavaScript(
+                  ${JSON.stringify(buildHostI18nRestoreExpr())},
+                  false,
+                )
+                .catch(() => {});
+              wcAppliedI18nTag.delete(wc);
+              wcOwnedI18n.delete(wc);
+            }
           }
           if (probeDue) wcLastProbeAt.set(wc, nowLoop);
         } catch {}
@@ -6985,13 +7096,13 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           activeConvId: focusedConvId,
           wantNative,
           wantNativeWallpaper,
-          wantHostI18n,
-          proxyActive: Boolean(liveProxy.enabled && liveProxy.url),
-          proxyEnabled: Boolean(liveProxy.enabled),
-          proxyDisplayUrl: liveProxy.displayUrl || '',
-          proxySpecKey: lastAppliedSessionProxyKey || liveProxy.specKey || '',
-          proxyStartupSpecKey: STARTUP_PROXY_SPEC_KEY || '',
-          proxyForceHttp1: Boolean(liveProxy.forceHttp1),
+          wantHostI18n: Boolean(officialI18nActive || wantLegacyHostI18n),
+          officialI18nCapable: true,
+          officialI18nSupported: Boolean(officialPack && officialPack.supported),
+          officialI18nActive: Boolean(officialI18nActive),
+          officialI18nLocale: officialI18nActive ? officialI18nLocale : '',
+          officialI18nLocalesCount: officialPack && Array.isArray(officialPack.locales) ? officialPack.locales.length : 0,
+          i18nMode: officialI18nActive ? 'official' : (wantLegacyHostI18n ? 'legacy' : 'off'),
           hostSlimActive: Boolean(startupHostSlim.enabled),
           hostSlimStartupKey: STARTUP_HOST_SLIM_KEY || 'off',
           updatedAtMs: now,
@@ -7009,6 +7120,12 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   function attachWebContents(wc) {
     if (!wc || trackedContents.has(wc)) return;
     trackedContents.add(wc);
+    const onDomReady = () => {
+      if (activeOfficialI18n && activeOfficialLocale && isHubWebContents(wc)) {
+        wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
+        void wc.executeJavaScript(buildOfficialLocaleSyncExpr(activeOfficialLocale), false).catch(() => {});
+      }
+    };
     const onLoad = () => {
       wcHudMounted.delete(wc);
       wcAppliedRendererTag.delete(wc);
@@ -7019,10 +7136,14 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       wcAppliedWpEngineTag.delete(wc);
       wcAppliedI18nTag.delete(wc);
       if (isHubWebContents(wc)) {
+        if (activeOfficialI18n && activeOfficialLocale) {
+          wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
+        }
         void syncAllContents(true);
       }
     };
     try {
+      wc.on('dom-ready', onDomReady);
       wc.on('did-finish-load', onLoad);
       wc.on('did-navigate-in-page', onLoad);
       wc.once('destroyed', () => {
@@ -7037,9 +7158,14 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         wcOwnedWallpaper.delete(wc);
         wcAppliedI18nTag.delete(wc);
         wcOwnedI18n.delete(wc);
+        wcAppliedOfficialLocale.delete(wc);
+        wcOfficialReloadAt.delete(wc);
       });
     } catch {}
     if (isHubWebContents(wc)) {
+      if (activeOfficialI18n && activeOfficialLocale) {
+        wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
+      }
       void syncAllContents(true);
     }
   }
@@ -7132,16 +7258,9 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
 
   if (electronMod && electronMod.app) {
     const { app, webContents } = electronMod;
-    app.on('login', (event, _wc, _req, authInfo, callback) => {
-      try {
-        if (authInfo && authInfo.isProxy && activeProxyAuth.username) {
-          event.preventDefault();
-          callback(activeProxyAuth.username, activeProxyAuth.password);
-        }
-      } catch {}
-    });
     app.on('web-contents-created', (_ev, wc) => attachWebContents(wc));
     app.whenReady().then(() => {
+      installOfficialI18nInterceptor();
       try {
         if (webContents && typeof webContents.getAllWebContents === 'function') {
           for (const wc of webContents.getAllWebContents()) {

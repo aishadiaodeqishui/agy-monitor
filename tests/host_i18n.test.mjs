@@ -12,17 +12,24 @@ import {
   buildHostI18nRuntimeScript,
   buildHostI18nSelfContainedScript,
   clearHostI18nCache,
+  clearOfficialHostI18nCache,
   HOST_I18N_VERSION,
+  inspectOfficialHostI18nSupport,
   loadHostI18nBundle,
+  OFFICIAL_HOST_LANGUAGES,
+  scanEmbeddedOfficialI18nZip,
   translateHostTextForTest,
 } from '../sidecars/agy_monitor/backend/host_i18n.mjs';
 import {
   buildMainHookScript,
   buildNativeHudRendererScript,
+  readNativeHudHeartbeat,
   stageLiveHudAssets,
 } from '../sidecars/agy_monitor/backend/hud_injector.mjs';
 import { formatAgoText } from '../sidecars/agy_monitor/backend/sessions.mjs';
 import { resolvePaths } from '../sidecars/agy_monitor/backend/paths.mjs';
+import { createStorage } from '../sidecars/agy_monitor/backend/storage.mjs';
+import { createMonitorHandlers } from '../sidecars/agy_monitor/main.mjs';
 
 test('host_i18n dictionary integrity: MIT curated bundle covers screenshot UI terms and dynamic patterns', () => {
   clearHostI18nCache();
@@ -415,4 +422,410 @@ test('sidebar relative time unification: project badges, sessions formatAgoText,
   vm.runInNewContext(buildHostI18nRestoreExpr(), sandbox, { filename: 'host_i18n_sidebar_restore.js' });
   assert.equal(sMonth.textContent, '2mo');
   assert.equal(sBigDay.textContent, '68d');
+});
+
+function buildSyntheticStoredZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const [name, content] of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 8);
+    lh.writeUInt32LE(dataBuf.length, 18);
+    lh.writeUInt32LE(dataBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lh, nameBuf, dataBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt32LE(dataBuf.length, 20);
+    cd.writeUInt32LE(dataBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+
+    offset += lh.length + nameBuf.length + dataBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function buildSyntheticAsarForI18n(files) {
+  const root = { files: {} };
+  const chunks = [];
+  let offset = 0;
+  for (const [rel, content] of Object.entries(files)) {
+    const buf = Buffer.from(content, 'utf8');
+    const parts = rel.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur.files[parts[i]] = cur.files[parts[i]] || { files: {} };
+      cur = cur.files[parts[i]];
+    }
+    cur.files[parts[parts.length - 1]] = { size: buf.length, offset: String(offset) };
+    chunks.push(buf);
+    offset += buf.length;
+  }
+  const jsonBuf = Buffer.from(JSON.stringify(root), 'utf8');
+  const pad = (4 - (jsonBuf.length % 4)) % 4;
+  const headerPadded = Buffer.concat([jsonBuf, Buffer.alloc(pad)]);
+  const headerSize = 4 + 4 + headerPadded.length;
+  const pre = Buffer.alloc(16);
+  pre.writeUInt32LE(4, 0);
+  pre.writeUInt32LE(headerSize, 4);
+  pre.writeUInt32LE(headerSize - 4, 8);
+  pre.writeUInt32LE(jsonBuf.length, 12);
+  return Buffer.concat([pre, headerPadded, ...chunks]);
+}
+
+test('official host i18n detection: scans embedded ZIP locales, enforces version/pack fallback, and powers /api/language multi-language switching', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-official-i18n-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  clearOfficialHostI18nCache();
+
+  // 1. Synthetic modern language_server binary with embedded official WebUI ZIP (15 real locales + en-XA pseudo-locale)
+  const modernLsPath = path.join(tmpDir, 'modern', 'bin', 'language_server.exe');
+  fs.mkdirSync(path.dirname(modernLsPath), { recursive: true });
+  const zipEntries = [
+    ['index.html', '<!doctype html><html></html>'],
+    ['main.js', 'console.log("jetski");'],
+    ['i18n/en-XA.json', '{}'],
+    ...OFFICIAL_HOST_LANGUAGES.map((item) => [`i18n/${item.code}.json`, '{}']),
+  ];
+  const fakeBinaryPrefix = Buffer.from('MZ' + 'x'.repeat(2048), 'utf8');
+  const embeddedZip = buildSyntheticStoredZip(zipEntries);
+  fs.writeFileSync(modernLsPath, Buffer.concat([fakeBinaryPrefix, embeddedZip, Buffer.from('TRAILER')]));
+
+  const scanModern = scanEmbeddedOfficialI18nZip(modernLsPath);
+  assert.equal(scanModern.found, true);
+  assert.equal(scanModern.hasMainJs, true);
+  assert.equal(scanModern.locales.length, OFFICIAL_HOST_LANGUAGES.length);
+  assert.ok(!scanModern.locales.includes('en-XA'), 'pseudo-locale en-XA must be filtered out');
+  assert.ok(scanModern.locales.includes('zh-CN') && scanModern.locales.includes('ja') && scanModern.locales.includes('ko'));
+
+  // 2. Old Antigravity version (< 2.0.0) MUST fall back to legacy mode even if binary exists
+  const oldVerRes = inspectOfficialHostI18nSupport({
+    paths: { languageServerPath: modernLsPath, pluginDataDir: path.join(tmpDir, 'pd-oldver') },
+    appVersion: '1.9.8',
+    force: true,
+  });
+  assert.equal(oldVerRes.supported, false);
+  assert.equal(oldVerRes.reason, 'app_version_too_old');
+  assert.equal(oldVerRes.legacyFallback, true);
+  assert.deepEqual(oldVerRes.languages.map((x) => x.code), ['zh-CN', 'en']);
+
+  // 3. Old binary without embedded i18n/*.json MUST fall back to legacy mode
+  const oldLsPath = path.join(tmpDir, 'old', 'bin', 'language_server.exe');
+  fs.mkdirSync(path.dirname(oldLsPath), { recursive: true });
+  fs.writeFileSync(oldLsPath, Buffer.from('MZ_NO_I18N_PACK_HERE'.repeat(128), 'utf8'));
+  const missingPackRes = inspectOfficialHostI18nSupport({
+    paths: { languageServerPath: oldLsPath, pluginDataDir: path.join(tmpDir, 'pd-nopack') },
+    appVersion: '2.35.0',
+    force: true,
+  });
+  assert.equal(missingPackRes.supported, false);
+  assert.equal(missingPackRes.reason, 'no_official_pack');
+  assert.equal(missingPackRes.legacyFallback, true);
+
+  // 4. Missing binary MUST fall back to legacy mode
+  const missingBinRes = inspectOfficialHostI18nSupport({
+    paths: { languageServerPath: '', pluginDataDir: path.join(tmpDir, 'pd-missing') },
+    appVersion: '2.41.2',
+    force: true,
+  });
+  assert.equal(missingBinRes.supported, false);
+  assert.equal(missingBinRes.reason, 'ls_not_found');
+  assert.equal(missingBinRes.legacyFallback, true);
+
+  // 5. Modern Antigravity 2.41.2 with official pack enables all 15 languages in GET /api/preferences & POST /api/language
+  const modernAsar = path.join(tmpDir, 'modern', 'app.asar');
+  fs.writeFileSync(
+    modernAsar,
+    buildSyntheticAsarForI18n({
+      'package.json': JSON.stringify({ name: 'antigravity', version: '2.41.2', main: 'dist/main.js' }),
+      'dist/main.js': '"use strict";\n',
+    }),
+  );
+  const modernPaths = {
+    ...resolvePaths({
+      appDataDir: path.join(tmpDir, 'modern-appdata'),
+      geminiConfigDir: path.join(tmpDir, 'modern-config'),
+      hostAsarPath: modernAsar,
+    }),
+    languageServerPath: modernLsPath,
+  };
+  const modernStorage = createStorage(modernPaths);
+  await modernStorage.updatePrefs({ antiBanLevel: 'off', antiBanMode: false });
+  const modernRoutes = createMonitorHandlers({ paths: modernPaths, storage: modernStorage });
+
+  const modernPrefs = await modernRoutes.get('GET /api/preferences')();
+  assert.equal(modernPrefs.hostI18n.supported, true);
+  assert.equal(modernPrefs.hostI18n.localeCount, 15);
+  assert.equal(modernPrefs.hostI18n.legacyFallback, false);
+
+  const jaRes = await modernRoutes.get('POST /api/language')({ language: 'ja' });
+  assert.equal(jaRes.ok, true);
+  assert.equal(jaRes.language, 'ja');
+  assert.equal(jaRes.hostI18n.supported, true);
+  assert.equal((await modernStorage.getPrefs()).language, 'ja');
+
+  const badOfficialRes = await modernRoutes.get('POST /api/language')({ language: 'xx-INVALID' });
+  assert.equal(badOfficialRes.status, 400);
+
+  // 6. Legacy fallback API route: when official pack is absent, only zh-CN / en are accepted (keeps old behavior intact)
+  const oldAsar = path.join(tmpDir, 'old', 'app.asar');
+  fs.writeFileSync(
+    oldAsar,
+    buildSyntheticAsarForI18n({
+      'package.json': JSON.stringify({ name: 'antigravity', version: '2.35.0', main: 'dist/main.js' }),
+      'dist/main.js': '"use strict";\n',
+    }),
+  );
+  const oldPaths = {
+    ...resolvePaths({
+      appDataDir: path.join(tmpDir, 'old-appdata'),
+      geminiConfigDir: path.join(tmpDir, 'old-config'),
+      hostAsarPath: oldAsar,
+    }),
+    languageServerPath: oldLsPath,
+  };
+  const oldStorage = createStorage(oldPaths);
+  await oldStorage.updatePrefs({ antiBanLevel: 'off', antiBanMode: false });
+  const oldRoutes = createMonitorHandlers({ paths: oldPaths, storage: oldStorage });
+
+  const oldPrefs = await oldRoutes.get('GET /api/preferences')();
+  assert.equal(oldPrefs.hostI18n.supported, false);
+  assert.equal(oldPrefs.hostI18n.engine, 'legacy');
+  const legacyZh = await oldRoutes.get('POST /api/language')({ language: 'zh-CN' });
+  assert.equal(legacyZh.ok, true);
+  assert.equal(legacyZh.hostI18n.engine, 'legacy');
+  const legacyJaRejected = await oldRoutes.get('POST /api/language')({ language: 'ja' });
+  assert.equal(legacyJaRejected.status, 400);
+});
+
+test('native Electron main hook: official i18n webRequest redirect, live reload on switch, anti-ban bypass, and automatic legacy fallback', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-official-i18n-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pluginDir = path.join(tmpDir, '.gemini', 'config', 'plugins', 'agy-monitor');
+  const dataDir = path.join(tmpDir, '.gemini', 'antigravity', 'plugin_data', 'agy-monitor');
+  const resDir = path.join(tmpDir, 'antigravity-res');
+  const lsPath = path.join(resDir, 'bin', 'language_server.exe');
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(path.dirname(lsPath), { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"agy-monitor"}', 'utf8');
+  fs.writeFileSync(
+    path.join(dataDir, 'user_prefs.json'),
+    JSON.stringify({ antiBanLevel: 'off', antiBanMode: false, language: 'ja' }),
+    'utf8',
+  );
+  fs.writeFileSync(path.join(dataDir, 'themes.json'), JSON.stringify({ hudEnabled: false }), 'utf8');
+
+  const embeddedZip = buildSyntheticStoredZip([
+    ['main.js', 'console.log(1);'],
+    ['i18n/en.json', '{}'],
+    ['i18n/zh-CN.json', '{}'],
+    ['i18n/ja.json', '{}'],
+    ['i18n/ko.json', '{}'],
+  ]);
+  fs.writeFileSync(lsPath, Buffer.concat([Buffer.from('MZ' + 'a'.repeat(512)), embeddedZip]));
+
+  let beforeReqFilter = null;
+  let beforeReqHandler = null;
+  let readyCallback = null;
+  let reloadCount = 0;
+  const hubWc = {
+    id: 101,
+    isDestroyed: () => false,
+    getType: () => 'window',
+    getURL: () => 'https://127.0.0.1:54321/',
+    on: () => {},
+    once: () => {},
+    reloadIgnoringCache: () => { reloadCount += 1; },
+    executeJavaScript: async () => true,
+  };
+  const overlayWc = {
+    id: 202,
+    isDestroyed: () => false,
+    getType: () => 'webview',
+    getURL: () => 'https://127.0.0.1:54321/browser-overlay',
+  };
+  const fakeWin = { webContents: hubWc };
+
+  let watchHandler = null;
+  const fakeFs = {
+    ...fs,
+    watch: (_dir, cb) => {
+      watchHandler = cb;
+      return { unref() {}, close() {} };
+    },
+  };
+
+  const timers = [];
+  const fakeElectron = {
+    app: {
+      getVersion: () => '2.41.2',
+      isReady: () => false,
+      commandLine: { hasSwitch: () => false, appendSwitch: () => {} },
+      whenReady: () => ({
+        then: (fn) => {
+          readyCallback = fn;
+          return { catch: () => {} };
+        },
+      }),
+      on: () => {},
+    },
+    BrowserWindow: {
+      fromWebContents: (wc) => (wc === hubWc ? fakeWin : null),
+    },
+    webContents: {
+      getAllWebContents: () => [hubWc],
+      fromId: (id) => (id === 101 ? hubWc : id === 202 ? overlayWc : null),
+    },
+    session: {
+      defaultSession: {
+        webRequest: {
+          onBeforeRequest: (filter, handler) => {
+            beforeReqFilter = filter;
+            beforeReqHandler = handler;
+          },
+        },
+      },
+    },
+  };
+
+  vm.runInNewContext(
+    buildMainHookScript(),
+    {
+      require: (mod) => {
+        if (mod === 'fs' || mod === 'original-fs') return fakeFs;
+        if (mod === 'path') return path;
+        if (mod === 'os') return { ...os, homedir: () => tmpDir };
+        if (mod === 'electron') return fakeElectron;
+        throw new Error(`Unexpected require: ${mod}`);
+      },
+      module: { exports: {} },
+      exports: {},
+      process: {
+        env: {
+          AGY_MONITOR_PLUGIN_DATA_DIR: dataDir,
+          AGY_MONITOR_PLUGIN_ROOT: pluginDir,
+          AGY_MONITOR_LS_PATH: lsPath,
+        },
+        resourcesPath: resDir,
+        platform: process.platform,
+        pid: 9876,
+        on: () => {},
+      },
+      globalThis: {},
+      Buffer,
+      URL,
+      setTimeout: (fn) => {
+        timers.push(fn);
+        return timers.length;
+      },
+      setInterval: () => 1,
+      clearTimeout: () => {},
+      clearInterval: () => {},
+    },
+    { filename: 'agy-monitor-hud-main-official-i18n.js' },
+  );
+
+  assert.equal(typeof readyCallback, 'function');
+  readyCallback();
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.ok(beforeReqFilter && Array.isArray(beforeReqFilter.urls));
+  assert.equal(typeof beforeReqHandler, 'function');
+
+  // 1. Redirects /i18n/en.json?v=abc -> /i18n/ja.json?v=abc for Hub window
+  let redirectOut = null;
+  beforeReqHandler(
+    { url: 'https://127.0.0.1:54321/i18n/en.json?v=2247c7df', webContentsId: 101 },
+    (res) => { redirectOut = res; },
+  );
+  assert.equal(redirectOut?.redirectURL, 'https://127.0.0.1:54321/i18n/ja.json?v=2247c7df');
+
+  // 2. Does NOT redirect when already requesting target locale (prevents infinite redirect loop)
+  let sameOut = null;
+  beforeReqHandler(
+    { url: 'https://127.0.0.1:54321/i18n/ja.json?v=2247c7df', webContentsId: 101 },
+    (res) => { sameOut = res; },
+  );
+  assert.equal(sameOut?.redirectURL, undefined);
+  assert.equal(Object.keys(sameOut || {}).length, 0);
+
+  // 3. Does NOT redirect non-Hub webContents (e.g. browser overlay webview)
+  let nonHubOut = null;
+  beforeReqHandler(
+    { url: 'https://127.0.0.1:54321/i18n/en.json?v=2247c7df', webContentsId: 202 },
+    (res) => { nonHubOut = res; },
+  );
+  assert.equal(nonHubOut?.redirectURL, undefined);
+  assert.equal(Object.keys(nonHubOut || {}).length, 0);
+
+  // 4. Heartbeat reports officialI18nCapable + officialI18nActive + locale='ja', zero cold-start reload
+  const hb = readNativeHudHeartbeat({ nativeHudStatusFile: path.join(dataDir, 'native_hud_status.json') });
+  assert.equal(hb.officialI18nCapable, true);
+  assert.equal(hb.officialI18nSupported, true);
+  assert.equal(hb.officialI18nActive, true);
+  assert.equal(hb.officialI18nLocale, 'ja');
+  assert.equal(hb.i18nMode, 'official');
+  assert.equal(reloadCount, 0, 'cold start must not trigger redundant reload');
+
+  // 5. Switching language live to 'ko' updates redirect target AND triggers cache-bypassing reload on Hub webContents
+  fs.writeFileSync(
+    path.join(dataDir, 'user_prefs.json'),
+    JSON.stringify({ antiBanLevel: 'off', antiBanMode: false, language: 'ko' }),
+    'utf8',
+  );
+  assert.equal(typeof watchHandler, 'function');
+  watchHandler('change', 'user_prefs.json');
+  while (timers.length > 0) {
+    const fn = timers.shift();
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(reloadCount, 1, 'live official language switch must trigger reloadIgnoringCache once');
+  let koOut = null;
+  beforeReqHandler(
+    { url: 'https://127.0.0.1:54321/i18n/en.json?v=2247c7df', webContentsId: 101 },
+    (res) => { koOut = res; },
+  );
+  assert.equal(koOut?.redirectURL, 'https://127.0.0.1:54321/i18n/ko.json?v=2247c7df');
+
+  // 6. Turning Anti-Ban ON immediately stops intercepting /i18n/*.json
+  fs.writeFileSync(
+    path.join(dataDir, 'user_prefs.json'),
+    JSON.stringify({ antiBanLevel: 'medium', antiBanMode: true, language: 'ko' }),
+    'utf8',
+  );
+  watchHandler('change', 'user_prefs.json');
+  while (timers.length > 0) {
+    const fn = timers.shift();
+    fn();
+  }
+  await new Promise((r) => setTimeout(r, 25));
+  let antiBanOut = null;
+  beforeReqHandler(
+    { url: 'https://127.0.0.1:54321/i18n/en.json?v=2247c7df', webContentsId: 101 },
+    (res) => { antiBanOut = res; },
+  );
+  assert.equal(antiBanOut?.redirectURL, undefined);
+  assert.equal(Object.keys(antiBanOut || {}).length, 0);
 });

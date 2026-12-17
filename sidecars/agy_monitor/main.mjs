@@ -66,13 +66,12 @@ import {
   saveImportUploadChunk,
 } from './backend/session_transfer.mjs';
 import {
-  inspectProxyRuntimeStatus,
-  normalizeProxyBypass,
-  normalizeProxyConfig,
-  normalizeProxyUrl,
-  probeProxyConnectivity,
-  resolveEffectiveProxySpec,
-} from './backend/proxy_manager.mjs';
+  inspectOfficialHostI18nSupport,
+  isValidHostLocaleCode,
+  LEGACY_HOST_LANGUAGES,
+  VALID_HOST_LANGUAGES,
+} from './backend/host_i18n.mjs';
+import { resolveEffectiveProxySpec } from './backend/proxy_manager.mjs';
 import {
   benchmarkClashAiGroup,
   buildMihomoSplitOverride,
@@ -188,7 +187,7 @@ const BUILTIN_WP_ID_SET = new Set(BUILTIN_WALLPAPERS.map((wp) => wp.id));
 const ALLOWED_WINDOW_CAPS = new Set([256000, 512000, 1000000]);
 const VALID_SCOPES = new Set(['global', 'current']);
 const VALID_RANGES = new Set(['today', '7d', '30d']);
-const VALID_LANGUAGES = new Set(['zh-CN', 'en']);
+const VALID_LANGUAGES = VALID_HOST_LANGUAGES;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_THUMB_UPLOAD_BYTES = 2 * 1024 * 1024;
 
@@ -2003,7 +2002,6 @@ export function createMonitorHandlers({
       curPrefs.antiBanLevel,
       typeof curPrefs.antiBanMode === 'boolean' ? curPrefs.antiBanMode : undefined,
     );
-    const curProxy = normalizeProxyConfig(curPrefs.proxy);
     const curThemes = await store.getThemes();
     const curAccountsInfo = await accounts.listAccounts?.().catch(() => null);
     const curAutoSwitchEnabled = Boolean(curAccountsInfo?.settings?.autoSwitchEnabled);
@@ -2011,7 +2009,6 @@ export function createMonitorHandlers({
     const nextProfiles = { ...(curPrefs.antiBanProfiles || {}) };
     if (prevLevel !== policy.level) {
       nextProfiles[prevLevel] = {
-        proxyEnabled: Boolean(curProxy.enabled),
         hostThemeMode: curThemes.hostThemeMode,
         hudInjectionMode: curThemes.hudInjectionMode,
         hudAutoReinject: Boolean(curThemes.hudAutoReinject),
@@ -2034,15 +2031,10 @@ export function createMonitorHandlers({
       antiBanMode: policy.enabled,
       antiBanProfiles: nextProfiles,
     };
-    if (policy.blockProxy) {
-      prefsPatch.proxy = { ...curProxy, enabled: false };
-    } else if (typeof savedTargetProfile?.proxyEnabled === 'boolean') {
-      prefsPatch.proxy = { ...curProxy, enabled: savedTargetProfile.proxyEnabled };
-    }
     if (typeof savedTargetProfile?.quotaQueryEnabled === 'boolean') {
       prefsPatch.quotaQueryEnabled = savedTargetProfile.quotaQueryEnabled;
     }
-    if (!policy.blockHostInject && (savedTargetProfile?.language === 'zh-CN' || savedTargetProfile?.language === 'en')) {
+    if (!policy.blockHostInject && isValidHostLocaleCode(savedTargetProfile?.language)) {
       prefsPatch.language = savedTargetProfile.language;
     }
     const curBoostNorm = normalizeBoostConfig(curPrefs.boost);
@@ -2130,12 +2122,11 @@ export function createMonitorHandlers({
         await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
       }
     } else {
-      const restoredProxy = normalizeProxyConfig(updatedPrefs.proxy);
       const wantsNativeAsar = Boolean(
         savedTargetProfile &&
           (themes.hostThemeMode === 'inject' ||
             themes.hudInjectionMode === 'asar' ||
-            restoredProxy.enabled),
+            updatedPrefs.language !== 'en'),
       );
       const wantsCdpOrNative = Boolean(
         savedTargetProfile &&
@@ -2196,13 +2187,6 @@ export function createMonitorHandlers({
             directCloudCodeBlocked: true,
             statusLine: inspectOfficialStatusLine(resolvedPaths),
           };
-    const proxy = normalizeProxyConfig(updatedPrefs.proxy);
-    const proxyStatus = inspectProxyRuntimeStatus(
-      proxy,
-      nativeHud?.heartbeat || readNativeHudHeartbeat(resolvedPaths),
-      { fresh: true, asarState: nativeHud?.state || '' },
-    );
-
     return {
       ok: true,
       antiBanMode: policy.enabled,
@@ -2216,8 +2200,6 @@ export function createMonitorHandlers({
       language: updatedPrefs.language,
       quotaQueryEnabled,
       quotaCompliance,
-      proxy,
-      proxyStatus,
       themeState: {
         ...themes,
         hostThemeSynced: false,
@@ -2641,123 +2623,6 @@ export function createMonitorHandlers({
     });
   });
 
-  register('POST', '/api/preferences/proxy', async (data = {}) => {
-    const current = await store.getPrefs();
-    const curProxy = normalizeProxyConfig(current.proxy);
-    const src = data.proxy && typeof data.proxy === 'object' ? data.proxy : data;
-    const requestedEnabled = typeof src.enabled === 'boolean' ? src.enabled : curProxy.enabled;
-    const proxyPolicy = getAntiBanPolicy(current);
-    if (proxyPolicy.blockProxy && requestedEnabled !== false) {
-      return antiBanBlock('免 TUN 独立代理注入', proxyPolicy);
-    }
-
-    let nextUrl = curProxy.url;
-    if (src.url !== undefined) {
-      const check = normalizeProxyUrl(src.url);
-      if (!check.ok) {
-        return errorResponse(ResponseCtor, 400, check.error || '代理地址格式无效');
-      }
-      nextUrl = check.url;
-    }
-
-    const nextEnabled = typeof src.enabled === 'boolean' ? src.enabled : curProxy.enabled;
-    const nextForceHttp1 = typeof src.forceHttp1 === 'boolean' ? src.forceHttp1 : curProxy.forceHttp1;
-    const nextBypass = src.bypass !== undefined ? normalizeProxyBypass(src.bypass) : curProxy.bypass;
-
-    const updatedPrefs = await store.updatePrefs({
-      proxy: {
-        enabled: nextEnabled,
-        mode: nextUrl ? 'custom' : 'auto',
-        url: nextUrl,
-        bypass: nextBypass,
-        forceHttp1: nextForceHttp1,
-      },
-    });
-
-    let nativeHud = await inspectNativeHudState(resolvedPaths).catch(() => null);
-    if (
-      updatedPrefs.proxy?.enabled &&
-      nativeHud &&
-      nativeHud.supported &&
-      nativeHud.asarExists &&
-      (nativeHud.state === 'stock' || nativeHud.state === 'outdated')
-    ) {
-      const themes = await store.getThemes().catch(() => ({}));
-      if (themes.hudAutoReinject !== false) {
-        const liteMode = Boolean(updatedPrefs.liteMode);
-        const inst = await installNativeHud(resolvedPaths, {
-          liteMode,
-          themes: { ...themes, liteMode },
-        }).catch(() => null);
-        if (inst?.status) {
-          nativeHud = inst.status;
-        }
-      }
-    }
-
-    const proxyStatus = inspectProxyRuntimeStatus(
-      updatedPrefs.proxy,
-      nativeHud?.heartbeat || readNativeHudHeartbeat(resolvedPaths),
-      { fresh: true, asarState: nativeHud?.state || '' },
-    );
-
-    return {
-      ok: true,
-      proxy: updatedPrefs.proxy,
-      proxyStatus,
-    };
-  });
-
-  register('POST', '/api/proxy/test', async (data = {}) => {
-    const proxyPolicy = await getAntiBanPolicyFn();
-    if (proxyPolicy.blockProxy) {
-      return antiBanBlock('独立代理测速', proxyPolicy);
-    }
-    const rawUrl = typeof data.url === 'string' ? data.url.trim() : '';
-    let targetUrl = '';
-    if (rawUrl) {
-      const check = normalizeProxyUrl(rawUrl);
-      if (!check.ok) {
-        return errorResponse(ResponseCtor, 400, check.error || '代理地址格式无效');
-      }
-      targetUrl = check.url;
-    } else {
-      const prefs = await store.getPrefs();
-      const effective = resolveEffectiveProxySpec(
-        { ...normalizeProxyConfig(prefs.proxy), enabled: true },
-        { fresh: true },
-      );
-      targetUrl = effective.url;
-    }
-
-    if (!targetUrl) {
-      return {
-        ok: false,
-        reachable: false,
-        tunnelOk: false,
-        latencyMs: 0,
-        url: '',
-        error: '未填自定义地址且未检测到已开启的系统代理（当前为直连）',
-      };
-    }
-
-    const timeoutMs = Number.isFinite(Number(data.timeoutMs)) ? Number(data.timeoutMs) : 4500;
-    const targetHost =
-      typeof data.targetHost === 'string' && data.targetHost.trim()
-        ? data.targetHost.trim().slice(0, 160)
-        : undefined;
-    const targetPort =
-      Number.isInteger(Number(data.targetPort)) && Number(data.targetPort) >= 1 && Number(data.targetPort) <= 65535
-        ? Number(data.targetPort)
-        : undefined;
-
-    return probeProxyConnectivity(targetUrl, {
-      timeoutMs,
-      ...(targetHost ? { targetHost } : {}),
-      ...(targetPort ? { targetPort } : {}),
-    });
-  });
-
   // =========================================================================
   // Gemini Network Optimizer & 3-Round Diagnostics (follow / auto node mode)
   // =========================================================================
@@ -2828,13 +2693,12 @@ export function createMonitorHandlers({
   register('POST', '/api/network/gemini/checkup', async (data = {}) => {
     const prefs = await store.getPrefs();
     const netCfg = normalizeGeminiNetConfig(prefs.geminiNet);
-    const proxyCfg = normalizeProxyConfig(prefs.proxy);
     const rounds = Number.isInteger(Number(data?.rounds))
       ? Math.max(2, Math.min(5, Number(data.rounds)))
       : 3;
 
     const checkup = await geminiCheckupRunner({
-      proxyConfig: { ...proxyCfg, enabled: true },
+      proxyConfig: { enabled: true, mode: 'auto', url: '' },
       geminiNetConfig: netCfg,
       cacheDbPath: resolvedPaths.cacheDbPath,
       warmKeeper: geminiWarmKeeper,
@@ -3143,15 +3007,34 @@ export function createMonitorHandlers({
             statusLine: inspectOfficialStatusLine(resolvedPaths),
           };
 
-    const proxy = normalizeProxyConfig(prefs.proxy);
-    const proxyStatus = inspectProxyRuntimeStatus(
-      proxy,
-      nativeHud?.heartbeat || readNativeHudHeartbeat(resolvedPaths),
-      { asarState: nativeHud?.state || '' },
-    );
+    const buildHostI18nStatus = (nativeHudState, currentLanguage = 'zh-CN') => {
+      const official = inspectOfficialHostI18nSupport({
+        paths: resolvedPaths,
+        asarPath: nativeHudState?.asarPath || '',
+        appVersion: nativeHudState?.appVersion || '',
+      });
+      const hb = nativeHudState?.heartbeat || readNativeHudHeartbeat(resolvedPaths);
+      const nativeOfficialLive = Boolean(hb?.hookAlive && hb?.officialI18nCapable);
+      const engine = !official.supported
+        ? 'legacy'
+        : nativeOfficialLive
+          ? 'official_live'
+          : 'official_pending_restart';
+      return {
+        ...official,
+        engine,
+        nativeOfficialLive,
+        activeLocale: currentLanguage || 'zh-CN',
+        hookVersion: hb?.version || '',
+        asarState: nativeHudState?.state || '',
+      };
+    };
+
+    const hostI18n = buildHostI18nStatus(nativeHud, prefs.language);
 
     return {
       language: prefs.language,
+      hostI18n,
       windowCap: prefs.windowCap,
       activePromptId: prefs.activePromptId,
       quotaQueryEnabled,
@@ -3163,8 +3046,6 @@ export function createMonitorHandlers({
         ...normalizeBoostConfig(prefs.boost),
         ...(antiBanPolicy.blockHostInject ? { chatUxBoost: false } : {}),
       },
-      proxy,
-      proxyStatus,
       geminiNet: sanitizePublicGeminiNetConfig(prefs.geminiNet),
       geminiWarmStatus: geminiWarmKeeper?.getStatus?.() || null,
       notify: sanitizePublicNotifyConfig(prefs.notify),
@@ -4490,22 +4371,77 @@ export function createMonitorHandlers({
   register('POST', '/api/language', async (data = {}) => {
     const hostPolicy = await getAntiBanPolicyFn();
     if (hostPolicy.blockHostInject) {
-      return antiBanBlock('主窗口 DOM 汉化注入', hostPolicy);
+      return antiBanBlock('主窗口语言切换注入', hostPolicy);
     }
     const language = typeof data.language === 'string' ? data.language.trim() : '';
-    if (!VALID_LANGUAGES.has(language)) {
-      return errorResponse(ResponseCtor, 400, '不支持的语言代码，仅支持 zh-CN 或 en');
+    let nativeHudState = await inspectNativeHudState(resolvedPaths).catch(() => null);
+    const officialInfo = inspectOfficialHostI18nSupport({
+      paths: resolvedPaths,
+      asarPath: nativeHudState?.asarPath || '',
+      appVersion: nativeHudState?.appVersion || '',
+    });
+
+    if (officialInfo.supported) {
+      const allowedOfficial = new Set(officialInfo.locales);
+      if (!allowedOfficial.has(language)) {
+        return errorResponse(
+          ResponseCtor,
+          400,
+          `不支持的官方语言代码「${language || '(空)'}」，当前客户端支持：${officialInfo.locales.join(', ')}`,
+        );
+      }
+    } else if (!LEGACY_HOST_LANGUAGES.has(language)) {
+      return errorResponse(
+        ResponseCtor,
+        400,
+        '当前 Antigravity 版本未检测到官方语言包，旧版兼容模式仅支持 zh-CN 或 en',
+      );
     }
+
     const updatedPrefs = await store.updatePrefs({ language });
     const themes = await store.getThemes();
     const liteMode = Boolean(updatedPrefs?.liteMode);
     const themesWithLite = { ...themes, liteMode };
     await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-    const cdpStatus = await cdp
-      .syncHostLanguage(language, themesWithLite, { liteMode })
-      .catch(() => cdp.getStatus(themesWithLite));
-    const nativeHud = readNativeHudHeartbeat(resolvedPaths);
-    return { ok: true, language, cdp: cdpStatus, nativeHud };
+
+    if (
+      officialInfo.supported &&
+      nativeHudState &&
+      nativeHudState.supported &&
+      nativeHudState.asarExists &&
+      (nativeHudState.state === 'stock' || nativeHudState.state === 'outdated') &&
+      themes.hudAutoReinject !== false
+    ) {
+      const inst = await installNativeHud(resolvedPaths, { liteMode, themes: themesWithLite }).catch(() => null);
+      if (inst?.status) {
+        nativeHudState = inst.status;
+      }
+    }
+
+    const hb = nativeHudState?.heartbeat || readNativeHudHeartbeat(resolvedPaths);
+    const nativeOfficialLive = Boolean(officialInfo.supported && hb?.hookAlive && hb?.officialI18nCapable);
+    const cdpStatus = nativeOfficialLive
+      ? await cdp
+          .syncHostLanguage('en', themesWithLite, { liteMode })
+          .catch(() => cdp.getStatus(themesWithLite))
+      : await cdp
+          .syncHostLanguage(language, themesWithLite, { liteMode })
+          .catch(() => cdp.getStatus(themesWithLite));
+
+    const hostI18n = {
+      ...officialInfo,
+      engine: !officialInfo.supported
+        ? 'legacy'
+        : nativeOfficialLive
+          ? 'official_live'
+          : 'official_pending_restart',
+      nativeOfficialLive,
+      activeLocale: language,
+      hookVersion: hb?.version || '',
+      asarState: nativeHudState?.state || '',
+    };
+
+    return { ok: true, language, hostI18n, cdp: cdpStatus, nativeHud: hb };
   });
 
   register('GET', '/api/update/status', async (data = {}) => {
@@ -4584,7 +4520,6 @@ export function createMonitorHandlers({
 
       const resetStoredSwitches = async () => {
         const curPrefs = await store.getPrefs().catch(() => ({}));
-        const curProxy = normalizeProxyConfig(curPrefs?.proxy);
         const curMemGuard =
           curPrefs?.memoryGuard && typeof curPrefs.memoryGuard === 'object' ? curPrefs.memoryGuard : {};
         const curHostSlim =
@@ -4593,7 +4528,6 @@ export function createMonitorHandlers({
           .updatePrefs({
             antiBanLevel: 'medium',
             antiBanMode: true,
-            proxy: { ...curProxy, enabled: false },
             memoryGuard: {
               ...curMemGuard,
               hostSlim: { ...curHostSlim, enabled: false },
@@ -5258,7 +5192,7 @@ export async function startSidecarServer({
     const liteMode = Boolean(prefs?.liteMode);
     return {
       themes: { ...themes, liteMode },
-      hostLanguage: prefs?.language === 'en' ? 'en' : 'zh-CN',
+      hostLanguage: isValidHostLocaleCode(prefs?.language) ? prefs.language.trim() : 'zh-CN',
       liteMode,
     };
   };
@@ -5352,9 +5286,8 @@ export async function startSidecarServer({
   const sharedGeminiWarmKeeper = createGeminiWarmKeeper({
     resolveProxyUrl: async () => {
       try {
-        const prefs = await storage.getPrefs();
         const eff = resolveEffectiveProxySpec(
-          { ...normalizeProxyConfig(prefs.proxy), enabled: true },
+          { enabled: true, mode: 'auto', url: '' },
           { fresh: false },
         );
         return eff.url || '';
@@ -5518,15 +5451,14 @@ export async function startSidecarServer({
           themes.activeWallpaperId &&
           (themes.hostThemeMode === 'inject' || !themes.hostThemeMode),
       );
-      const wantNativeProxy = prefs.proxy?.enabled !== false;
       const wantHostI18n = prefs.language !== 'en';
 
-      if (!wantNativeHud && !wantNativeWallpaper && !wantNativeProxy && !wantHostI18n) {
+      if (!wantNativeHud && !wantNativeWallpaper && !wantHostI18n) {
         return;
       }
       await stageLiveHudAssets(paths, themesWithLite, { liteMode }).catch(() => {});
 
-      if (autoReinject && ((wantNativeHud && mode === 'asar') || wantNativeWallpaper || wantNativeProxy || wantHostI18n)) {
+      if (autoReinject && ((wantNativeHud && mode === 'asar') || wantNativeWallpaper || wantHostI18n)) {
         const st = await inspectNativeHudState(paths).catch(() => null);
         if (st && st.supported && st.asarExists && (st.state === 'stock' || st.state === 'outdated')) {
           const now = Date.now();

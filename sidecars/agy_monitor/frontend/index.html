@@ -895,10 +895,26 @@
                 <span class="theme-section-title" data-i18n="theme.languageTitle">主窗口语言</span>
                 <span class="theme-section-sub" data-i18n="theme.languageSub">切换 Antigravity 界面语言</span>
               </div>
-              <div class="filter-tab-group" id="languageSelector" role="tablist" aria-label="Antigravity 宿主界面语言">
-                <button class="filter-tab is-active" type="button" role="tab" data-lang="zh-CN" aria-selected="true">简体中文</button>
-                <button class="filter-tab" type="button" role="tab" data-lang="en" aria-selected="false">English</button>
+              <div class="theme-language-controls">
+                <div class="filter-tab-group" id="languageSelector" role="tablist" aria-label="Antigravity 宿主界面语言">
+                  <button class="filter-tab is-active" type="button" role="tab" data-lang="zh-CN" aria-selected="true">简体中文</button>
+                  <button class="filter-tab" type="button" role="tab" data-lang="en" aria-selected="false">English</button>
+                </div>
+                <select
+                  class="theme-lang-select"
+                  id="hostLanguageSelect"
+                  aria-label="选择 Antigravity 官方语言包"
+                  data-i18n-aria="theme.languageSelectAria"
+                  hidden
+                >
+                  <option value="zh-CN">简体中文 (zh-CN)</option>
+                  <option value="en">English (en)</option>
+                </select>
               </div>
+            </div>
+            <div class="theme-language-meta" id="languageEngineMeta" hidden>
+              <span class="boundary-badge is-scoped" id="languageEngineBadge"></span>
+              <span class="theme-language-hint" id="languageEngineHint"></span>
             </div>
           </section>
             </div>
@@ -1428,54 +1444,6 @@
         <!-- 其他面板：紧凑设置项 + 项目信息与版本更新流 -->
         <div class="monitor-tab-panel monitor-other-panel" id="panelOther" data-subnav-panel="other" aria-label="其他设置" data-i18n-aria="other.ariaLabel" hidden>
           <div class="other-settings-grid">
-          <!-- 选项零（顶部）：免 TUN 代理（在防封模式「禁中高危 / 极致防封」下禁用） -->
-          <section class="other-card is-disabled is-antiban-locked" id="otherProxyCard" aria-label="免 TUN 独立代理" data-i18n-aria="other.proxyAriaLabel">
-            <div class="other-card-head">
-              <div class="other-card-title-group">
-                <span class="other-card-title" data-i18n="other.proxyTitle">免 TUN 代理</span>
-                <span class="other-card-sub" data-i18n="other.proxySub">独立代理 Antigravity，无需开启全局 TUN</span>
-              </div>
-              <div class="other-card-controls">
-                <span class="other-status-pill is-off" id="otherProxyBadge" data-i18n="other.antiBanLockedBadge">防封禁用</span>
-                <label class="other-switch">
-                  <input
-                    type="checkbox"
-                    id="otherProxyToggle"
-                    disabled
-                    aria-checked="false"
-                    aria-label="开启或关闭免 TUN 代理"
-                    data-i18n-aria="other.proxyToggleAria"
-                  />
-                  <span class="other-switch-slider" aria-hidden="true"></span>
-                </label>
-              </div>
-            </div>
-
-            <div class="other-proxy-body" id="otherProxyBody" hidden>
-              <div class="other-proxy-input-row">
-                <input
-                  class="other-cmd-input other-proxy-input"
-                  id="otherProxyUrlInput"
-                  type="text"
-                  placeholder="留空自动读系统代理，或填 http://127.0.0.1:7897"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-label="独立代理地址"
-                  data-i18n-aria="other.proxyUrlAria"
-                />
-                <button class="theme-pill-btn is-primary" id="otherProxySaveBtn" type="button" data-i18n="other.proxySaveBtn">保存</button>
-                <button class="theme-pill-btn" id="otherProxyTestBtn" type="button" data-i18n="other.proxyTestBtn">测速</button>
-              </div>
-              <div class="other-proxy-foot">
-                <label class="other-proxy-check" title="开启 GODEBUG=http2client=0，修复部分本地代理下 Go 语言服务 HTTP/2 EOF 断连">
-                  <input type="checkbox" id="otherProxyHttp1Toggle" aria-label="强制 HTTP/1.1" />
-                  <span data-i18n="other.proxyHttp1Label">强制 HTTP/1.1</span>
-                </label>
-                <span class="other-proxy-hint" id="otherProxyHint" data-i18n="other.proxyHintAuto">留空自动读取系统代理；修改后重启生效</span>
-              </div>
-            </div>
-          </section>
-
           <!-- 选项零-A：Gemini 网络优化与三轮链路体检 -->
           <section class="other-card" id="otherGeminiNetCard" aria-label="Gemini 网络优化与三轮体检">
             <div class="other-card-head">
@@ -1553,7 +1521,7 @@
             <div class="other-card-head">
               <div class="other-card-title-group">
                 <span class="other-card-title" data-i18n="other.antiBanTitle">防封模式</span>
-                <span class="other-card-sub" data-i18n="other.antiBanSub">禁用多账号切号、宿主注入、独立代理与主动额度轮询</span>
+                <span class="other-card-sub" data-i18n="other.antiBanSub">禁用多账号切号、宿主注入与主动额度轮询</span>
               </div>
               <div class="other-card-controls">
                 <span class="other-status-pill is-warn" id="otherAntiBanBadge" data-i18n="other.antiBanLevelMedium">禁中高危</span>
@@ -1590,11 +1558,10 @@
             <div class="other-antiban-tags">
               <span class="other-antiban-tag is-blocked" data-antiban-tag="accounts" data-i18n="other.antiBanTagAccounts">多账号 OAuth/切号</span>
               <span class="other-antiban-tag is-blocked" data-antiban-tag="hostInject" data-i18n="other.antiBanTagHostInject">app.asar/CDP 注入</span>
-              <span class="other-antiban-tag is-blocked" data-antiban-tag="proxy" data-i18n="other.antiBanTagProxy">免 TUN 代理</span>
               <span class="other-antiban-tag" data-antiban-tag="quotaRpc" data-i18n="other.antiBanTagQuotaRpc">主动额度 RPC</span>
             </div>
             <div class="other-antiban-note" id="otherAntiBanNote" data-i18n="other.antiBanNoteMedium">
-              禁中高危：已禁多账号、宿主注入与免 TUN 代理，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。
+              禁中高危：已禁多账号与宿主注入，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。
             </div>
           </section>
 

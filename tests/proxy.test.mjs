@@ -239,8 +239,8 @@ test('proxy_manager: live HTTP CONNECT & SOCKS5 (with auth) tunnel connectivity 
   }
 });
 
-test('proxy integration: default OFF under medium anti-ban, unlocked under high/off, API validation/persistence, native main hook, and Other tab layout', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-proxy-int-'));
+test('TUN-free proxy retirement: routes, UI card, and native hook proxy injection are cleanly removed while system-proxy helpers remain available', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-proxy-retired-'));
   try {
     const paths = resolvePaths({
       appDataDir: path.join(tmpDir, 'appdata'),
@@ -249,109 +249,46 @@ test('proxy integration: default OFF under medium anti-ban, unlocked under high/
     });
     const storage = createStorage(paths);
 
-    // 1. Default prefs enable medium anti-ban (zero-invasive) and keep proxy disabled out of the box
+    // 1. Prefs no longer store TUN-free proxy config
     const initPrefs = await storage.getPrefs();
     assert.equal(initPrefs.antiBanLevel, 'medium');
-    assert.equal(initPrefs.antiBanMode, true);
-    assert.equal(initPrefs.proxy.enabled, false);
-    assert.equal(initPrefs.proxy.mode, 'auto');
+    assert.equal(initPrefs.proxy, undefined);
 
-    // 2. Sidecar API routes
+    // 2. Sidecar routes no longer expose /api/preferences/proxy or /api/proxy/test
     const routes = createMonitorHandlers({ paths, storage });
-    const getPrefs = routes.get('GET /api/preferences');
-    const postAntiBan = routes.get('POST /api/preferences/anti-ban');
-    const postProxy = routes.get('POST /api/preferences/proxy');
-    const postTest = routes.get('POST /api/proxy/test');
-    assert.equal(typeof postProxy, 'function');
-    assert.equal(typeof postTest, 'function');
+    assert.equal(routes.get('POST /api/preferences/proxy'), undefined);
+    assert.equal(routes.get('POST /api/proxy/test'), undefined);
+    const prefResp = await routes.get('GET /api/preferences')();
+    assert.equal(prefResp.proxy, undefined);
+    assert.equal(prefResp.proxyStatus, undefined);
 
-    const prefResp = await getPrefs();
-    assert.equal(prefResp.proxy.enabled, false);
-    assert.equal(typeof prefResp.proxyStatus.state, 'string');
-
-    // Default medium anti-ban blocks proxy config writes (403)
-    const blockedResp = await postProxy({ enabled: true, url: 'http://127.0.0.1:7897' });
-    assert.equal(blockedResp.status, 403);
-
-    // Switching to 'high' (high-risk only) unlocks proxy while still blocking multi-account
-    const highResp = await postAntiBan({ level: 'high' });
-    assert.equal(highResp.ok, true);
-    assert.equal(highResp.antiBanLevel, 'high');
-
-    // Reject malformed URL with HTTP 400
-    const badResp = await postProxy({ url: 'ftp://bad.host:21' });
-    assert.equal(badResp.status, 400);
-
-    // Persist custom proxy + forceHttp1
-    const savedResp = await postProxy({
-      enabled: true,
-      url: 'socks5h://127.0.0.1:7897',
-      forceHttp1: true,
-    });
-    assert.equal(savedResp.ok, true);
-    assert.equal(savedResp.proxy.enabled, true);
-    assert.equal(savedResp.proxy.mode, 'custom');
-    assert.equal(savedResp.proxy.url, 'socks5h://127.0.0.1:7897');
-    assert.equal(savedResp.proxy.forceHttp1, true);
-
-    // Toggle off preserves saved URL
-    const offResp = await postProxy({ enabled: false });
-    assert.equal(offResp.ok, true);
-    assert.equal(offResp.proxy.enabled, false);
-    assert.equal(offResp.proxy.url, 'socks5h://127.0.0.1:7897');
-    assert.equal(offResp.proxyStatus.state, 'disabled');
-
-    // Heartbeat exposes proxy telemetry fields
-    fs.mkdirSync(path.dirname(paths.nativeHudStatusFile), { recursive: true });
-    fs.writeFileSync(
-      paths.nativeHudStatusFile,
-      JSON.stringify({
-        version: NATIVE_HUD_VERSION,
-        pid: 1234,
-        mountedCount: 1,
-        proxyActive: true,
-        proxyEnabled: true,
-        proxyDisplayUrl: 'http://127.0.0.1:7897',
-        proxySpecKey: 'http://127.0.0.1:7897|localhost,127.0.0.1,::1|h2',
-        proxyStartupSpecKey: 'http://127.0.0.1:7897|localhost,127.0.0.1,::1|h2',
-        proxyForceHttp1: false,
-        updatedAtMs: Date.now(),
-      }),
-      'utf8',
-    );
-    const hb = readNativeHudHeartbeat(paths);
-    assert.equal(hb.proxyActive, true);
-    assert.equal(hb.proxyDisplayUrl, 'http://127.0.0.1:7897');
-
-    // 3. Native Electron main-process hook parses cleanly & never sets NODE_USE_ENV_PROXY
+    // 3. Native Electron main-process hook parses cleanly & never injects proxy flags/env/setProxy
     const mainHookSrc = buildMainHookScript();
     assert.doesNotThrow(() => new vm.Script(mainHookSrc, { filename: 'agy-monitor-hud-main.js' }));
-    assert.match(mainHookSrc, /proxy-server/);
-    assert.match(mainHookSrc, /proxy-bypass-list/);
-    assert.match(mainHookSrc, /http2client=0/);
-    assert.match(mainHookSrc, /defaultSession\.setProxy/);
+    assert.doesNotMatch(mainHookSrc, /proxy-server/);
+    assert.doesNotMatch(mainHookSrc, /proxy-bypass-list/);
+    assert.doesNotMatch(mainHookSrc, /defaultSession\.setProxy/);
+    assert.doesNotMatch(mainHookSrc, /AGY_MONITOR_INJECTED_PROXY/);
     assert.doesNotMatch(mainHookSrc, /NODE_USE_ENV_PROXY/);
 
-    // 4. HTML places #otherProxyCard -> #otherAntiBanCard -> #otherQuotaMasterCard, with safe default switches
+    // 4. HTML removes #otherProxyCard while preserving #otherGeminiNetCard -> #otherAntiBanCard -> #otherQuotaMasterCard
     const frontendDir = path.resolve(process.cwd(), 'sidecars/agy_monitor/frontend');
     const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
     const panelStart = html.indexOf('id="panelOther"');
-    const proxyCardIdx = html.indexOf('id="otherProxyCard"', panelStart);
+    assert.equal(html.indexOf('id="otherProxyCard"'), -1);
+    const geminiCardIdx = html.indexOf('id="otherGeminiNetCard"', panelStart);
     const antiBanCardIdx = html.indexOf('id="otherAntiBanCard"', panelStart);
     const quotaCardIdx = html.indexOf('id="otherQuotaMasterCard"', panelStart);
-    assert.ok(panelStart > 0 && proxyCardIdx > panelStart && antiBanCardIdx > proxyCardIdx && quotaCardIdx > antiBanCardIdx);
+    assert.ok(panelStart > 0 && geminiCardIdx > panelStart && antiBanCardIdx > geminiCardIdx && quotaCardIdx > antiBanCardIdx);
     const antiBanInputTag = html.match(/<input[^>]*id="otherAntiBanToggle"[^>]*>/i)?.[0] || '';
-    const proxyInputTag = html.match(/<input[^>]*id="otherProxyToggle"[^>]*>/i)?.[0] || '';
     assert.match(antiBanInputTag, /\schecked(?=[\s/>=])/i);
-    assert.doesNotMatch(proxyInputTag, /\schecked(?=[\s/>=])/i);
-    assert.match(proxyInputTag, /\sdisabled(?=[\s/>=])/i);
 
-    // 5. Frontend bundle compiles cleanly with updated other_hub.js
+    // 5. Frontend bundle compiles cleanly with no TUN-free proxy UI or routes
     const bundle = await buildFrontendBundle(frontendDir);
     assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'bundle.js' }));
-    assert.match(bundle, /otherProxyToggle/);
-    assert.match(bundle, /\/api\/preferences\/proxy/);
-    assert.match(bundle, /\/api\/proxy\/test/);
+    assert.doesNotMatch(bundle, /otherProxyToggle/);
+    assert.doesNotMatch(bundle, /\/api\/preferences\/proxy/);
+    assert.doesNotMatch(bundle, /\/api\/proxy\/test/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

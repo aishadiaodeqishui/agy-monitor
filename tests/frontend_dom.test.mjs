@@ -1884,7 +1884,6 @@ test('frontend DOM: Anti-Ban downgrade ToS confirmation modal, locked hover tool
     enabled: lvl !== 'off',
     blockAccounts: lvl !== 'off',
     blockHostInject: lvl === 'medium' || lvl === 'strict',
-    blockProxy: lvl === 'medium' || lvl === 'strict',
     blockActiveQuotaRpc: lvl === 'strict',
   });
 
@@ -1909,7 +1908,6 @@ test('frontend DOM: Anti-Ban downgrade ToS confirmation modal, locked hover tool
                 antiBanLevel: currentLevel,
                 antiBanMode: policy.enabled,
                 antiBanPolicy: policy,
-                proxy: { enabled: !policy.blockProxy, mode: 'auto', url: '' },
                 quotaQueryEnabled: true,
                 quotaCompliance: { quotaQueryEnabled: true, passiveOnly: policy.blockActiveQuotaRpc, statusLine: {} },
                 themeState: {
@@ -1933,7 +1931,6 @@ test('frontend DOM: Anti-Ban downgrade ToS confirmation modal, locked hover tool
                 antiBanLevel: currentLevel,
                 antiBanMode: policy.enabled,
                 antiBanPolicy: policy,
-                proxy: { enabled: !policy.blockProxy, mode: 'auto', url: '' },
                 quotaQueryEnabled: true,
                 quotaCompliance: { quotaQueryEnabled: true, passiveOnly: policy.blockActiveQuotaRpc, statusLine: {} },
                 prompts: [],
@@ -2005,12 +2002,13 @@ test('frontend DOM: Anti-Ban downgrade ToS confirmation modal, locked hover tool
   assert.equal(otherPanel.hidden, false);
 
   // 2. Hovering greyed-out locked elements pops up mini tooltip pointing to Other tab Anti-Ban level
+  assert.equal(document.getElementById('otherProxyCard'), null, 'TUN-free proxy card must be removed');
   const lockTip = document.getElementById('antiBanLockTooltip');
   const lockTipText = document.getElementById('antiBanLockTooltipText');
-  const proxyCard = document.getElementById('otherProxyCard');
-  assert.equal(proxyCard.classList.contains('is-antiban-locked'), true);
-  assert.ok(proxyCard.getAttribute('data-antiban-lock-tip').includes('其他'));
-  document.dispatchEvent({ type: 'mouseover', target: proxyCard, clientX: 80, clientY: 120 });
+  const langSection = document.querySelector('.theme-language-section');
+  assert.equal(langSection.classList.contains('is-antiban-locked'), true);
+  assert.ok(langSection.getAttribute('data-antiban-lock-tip').includes('其他'));
+  document.dispatchEvent({ type: 'mouseover', target: langSection, clientX: 80, clientY: 120 });
   assert.equal(lockTip.hidden, false);
   assert.ok(lockTipText.textContent.includes('其他'));
   document.dispatchEvent({ type: 'mousemove', target: document.getElementById('otherAntiBanCard'), clientX: 10, clientY: 10 });

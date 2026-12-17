@@ -234,7 +234,6 @@ export function mountMonitorApp() {
       enabled: true,
       blockAccounts: true,
       blockHostInject: true,
-      blockProxy: true,
       blockActiveQuotaRpc: false,
     },
     preferences: null,
@@ -593,7 +592,6 @@ export function mountMonitorApp() {
       enabled: lvl !== "off",
       blockAccounts: lvl === "high" || lvl === "medium" || lvl === "strict",
       blockHostInject: lvl === "medium" || lvl === "strict",
-      blockProxy: lvl === "medium" || lvl === "strict",
       blockActiveQuotaRpc: lvl === "strict",
     };
   }
@@ -610,14 +608,11 @@ export function mountMonitorApp() {
       state.preferences.antiBanLevel = policy.level;
       state.preferences.antiBanMode = policy.enabled;
       state.preferences.antiBanPolicy = policy;
-      if (payload?.proxy && typeof payload.proxy === "object") {
-        state.preferences.proxy = payload.proxy;
-      }
       if (typeof payload?.quotaQueryEnabled === "boolean") {
         state.preferences.quotaQueryEnabled = payload.quotaQueryEnabled;
       }
-      if (payload?.language === "zh-CN" || payload?.language === "en") {
-        state.preferences.language = payload.language;
+      if (typeof payload?.language === "string" && payload.language.trim()) {
+        state.preferences.language = payload.language.trim();
       }
       if (payload?.themeState && typeof payload.themeState === "object") {
         state.preferences.themeState = payload.themeState;
@@ -644,8 +639,8 @@ export function mountMonitorApp() {
     if (payload?.themeState) {
       components.themeStudio?.applyThemeState?.(payload.themeState);
     }
-    if (payload?.language === "zh-CN" || payload?.language === "en") {
-      components.themeStudio?.setLanguage?.(payload.language);
+    if (typeof payload?.language === "string" && payload.language.trim()) {
+      components.themeStudio?.setLanguage?.(payload.language.trim());
     }
     components.themeStudio?.refreshBackdropStatus?.();
     if (typeof payload?.quotaQueryEnabled === "boolean" && payload.quotaQueryEnabled !== state.quotaQueryEnabled) {

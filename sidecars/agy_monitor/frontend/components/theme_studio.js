@@ -694,6 +694,10 @@ export function createThemeStudio({
   const ambientInteractiveBtn = document.getElementById("ambientInteractiveBtn");
   const languageSectionEl = document.querySelector(".theme-language-section");
   const languageSelector = document.getElementById("languageSelector");
+  const hostLanguageSelect = document.getElementById("hostLanguageSelect");
+  const languageEngineMeta = document.getElementById("languageEngineMeta");
+  const languageEngineBadge = document.getElementById("languageEngineBadge");
+  const languageEngineHint = document.getElementById("languageEngineHint");
   const hostThemeSyncBadge = document.getElementById("hostThemeSyncBadge");
   const backdropToggleBtn = document.getElementById("backdropToggleBtn");
   const backdropStatusBadge = document.getElementById("backdropStatusBadge");
@@ -1755,6 +1759,16 @@ export function createThemeStudio({
         }
       });
     }
+    if (hostLanguageSelect) {
+      hostLanguageSelect.disabled = antiBan;
+      hostLanguageSelect.classList.toggle("is-antiban-disabled", antiBan);
+      if (antiBan) {
+        hostLanguageSelect.setAttribute("data-antiban-lock-tip", hostInjectLockTip);
+      } else {
+        hostLanguageSelect.removeAttribute("data-antiban-lock-tip");
+      }
+    }
+    renderHostLanguageUi();
 
     if (nativeHudStatusBadge) {
       let cls = "boundary-badge is-scoped";
@@ -2607,14 +2621,115 @@ export function createThemeStudio({
     }
   };
 
+  let hostI18nState = {
+    supported: false,
+    engine: "legacy",
+    appVersion: "",
+    localeCount: 0,
+    languages: [
+      { code: "zh-CN", label: "简体中文", labelEn: "Simplified Chinese" },
+      { code: "en", label: "English", labelEn: "English" },
+    ],
+  };
+
+  const getHostLangDisplayLabel = (code) => {
+    const clean = typeof code === "string" && code.trim() ? code.trim() : "zh-CN";
+    const list = Array.isArray(hostI18nState?.languages) ? hostI18nState.languages : [];
+    const hit = list.find((item) => item && item.code === clean);
+    if (hit && hit.label) return hit.label;
+    return clean === "en" ? "English" : clean === "zh-CN" ? "简体中文" : clean;
+  };
+
+  const renderHostLanguageUi = () => {
+    const info = hostI18nState || {};
+    const officialSupported = Boolean(info.supported);
+    const langs =
+      officialSupported && Array.isArray(info.languages) && info.languages.length > 0
+        ? info.languages
+        : [
+            { code: "zh-CN", label: "简体中文", labelEn: "Simplified Chinese" },
+            { code: "en", label: "English", labelEn: "English" },
+          ];
+
+    if (hostLanguageSelect) {
+      hostLanguageSelect.hidden = !officialSupported;
+      if (officialSupported) {
+        const sig = langs.map((item) => `${item.code}:${item.label}`).join("|");
+        if (hostLanguageSelect.dataset.langSig !== sig) {
+          hostLanguageSelect.innerHTML = "";
+          langs.forEach((item) => {
+            const opt = document.createElement("option");
+            opt.value = item.code;
+            opt.textContent = `${item.label} (${item.code})`;
+            hostLanguageSelect.appendChild(opt);
+          });
+          hostLanguageSelect.dataset.langSig = sig;
+        }
+        if (langs.some((item) => item.code === currentLang)) {
+          hostLanguageSelect.value = currentLang;
+        }
+      }
+    }
+
+    if (languageSelector) {
+      languageSelector.querySelectorAll("[data-lang]").forEach((btn) => {
+        const isCurrent = btn.getAttribute("data-lang") === currentLang;
+        btn.classList.toggle("is-active", isCurrent);
+        btn.setAttribute("aria-selected", String(isCurrent));
+      });
+    }
+
+    if (languageEngineMeta && languageEngineBadge && languageEngineHint) {
+      languageEngineMeta.hidden = false;
+      const verTag = info.appVersion ? `v${info.appVersion}` : "Antigravity";
+      const count = Number(info.localeCount || langs.length || 0);
+      if (officialSupported && info.engine === "official_live") {
+        languageEngineBadge.className = "boundary-badge is-synced";
+        languageEngineBadge.textContent = tr(
+          "theme.languageEngineOfficialLive",
+          "官方语言包 · {count} 语种",
+          "Official Pack · {count} Locales",
+          { count }
+        );
+        languageEngineHint.textContent = tr(
+          "theme.languageHintOfficialLive",
+          "{ver} 原生内置词库，免解包安全加载并支持热切换",
+          "{ver} built-in catalog, zero-unpack safe hot-switch",
+          { ver: verTag }
+        );
+      } else if (officialSupported) {
+        languageEngineBadge.className = "boundary-badge is-scoped";
+        languageEngineBadge.textContent = tr(
+          "theme.languageEngineOfficialPending",
+          "官方语言包 · 重启生效",
+          "Official Pack · Restart AGY"
+        );
+        languageEngineHint.textContent = tr(
+          "theme.languageHintOfficialPending",
+          "已检测到 {ver} 内置 {count} 种官方语言，启用原生注入并重启后生效（当前由旧版兜底）",
+          "Detected {count} official locales in {ver}; enable native hook & restart to activate (legacy fallback active)",
+          { ver: verTag, count }
+        );
+      } else {
+        languageEngineBadge.className = "boundary-badge is-scoped";
+        languageEngineBadge.textContent = tr(
+          "theme.languageEngineLegacy",
+          "旧版兼容汉化",
+          "Legacy Compatibility"
+        );
+        languageEngineHint.textContent = tr(
+          "theme.languageHintLegacy",
+          "当前客户端未检测到官方语言包，自动保持旧版 DOM 汉化不变",
+          "Official language pack not found in this client version; keeping legacy DOM localization"
+        );
+      }
+    }
+  };
+
   const syncLanguageButtons = (lang) => {
-    currentLang = lang === "en" ? "en" : "zh-CN";
-    if (!languageSelector) return;
-    languageSelector.querySelectorAll("[data-lang]").forEach((btn) => {
-      const isCurrent = btn.getAttribute("data-lang") === currentLang;
-      btn.classList.toggle("is-active", isCurrent);
-      btn.setAttribute("aria-selected", String(isCurrent));
-    });
+    const clean = typeof lang === "string" && lang.trim() ? lang.trim() : "zh-CN";
+    currentLang = clean;
+    renderHostLanguageUi();
   };
 
   // Initial mount
@@ -3458,59 +3573,95 @@ export function createThemeStudio({
   }
   renderAmbientEffectCards(true);
 
-  // Language selector (controls Antigravity host UI via CDP; AGY Console stays fixed in zh-CN)
+  // Language selector (Official built-in pack preferred with automatic legacy DOM fallback)
+  const submitHostLanguageChange = async (nextLang) => {
+    if (state.antiBanMode) return;
+    const cleanNext = typeof nextLang === "string" ? nextLang.trim() : "";
+    if (!cleanNext || cleanNext === currentLang) return;
+    const prevLang = currentLang;
+    syncLanguageButtons(cleanNext);
+    onLanguageChange?.(cleanNext);
+    const langLabel = getHostLangDisplayLabel(cleanNext);
+    try {
+      const res = await postJson(apiFetch, "/api/language", { language: cleanNext });
+      if (destroyed) return;
+      if (res?.hostI18n && typeof res.hostI18n === "object") {
+        hostI18nState = { ...hostI18nState, ...res.hostI18n };
+        renderHostLanguageUi();
+      }
+      if (res?.cdp) {
+        state.backdropStatus = {
+          ...(state.backdropStatus || {}),
+          cdp: res.cdp,
+        };
+        renderBackdropCompanion();
+      }
+      if (res?.hostI18n?.engine === "official_live") {
+        onToast?.(
+          tr(
+            "theme.languageSavedOfficialLive",
+            "已切换官方语言包为：{lang}（主窗口正在热刷新生效）",
+            "Switched official language pack to: {lang} (reloading host UI)",
+            { lang: langLabel }
+          ),
+          "success"
+        );
+      } else if (res?.hostI18n?.supported) {
+        onToast?.(
+          tr(
+            "theme.languageSavedOfficialPending",
+            "已保存官方语言为「{lang}」（启用原生注入并重启 Antigravity 后启用官方语言包）",
+            "Saved official language \"{lang}\" (enable native hook & restart Antigravity to activate)",
+            { lang: langLabel }
+          ),
+          "info"
+        );
+      } else if (res?.cdp?.connected || res?.nativeHud?.hookAlive || res?.nativeHud?.alive) {
+        onToast?.(
+          tr("theme.languageSaved", "已切换 Antigravity 宿主界面为：{lang}", "Switched Antigravity host UI language to: {lang}", {
+            lang: langLabel,
+          }),
+          "success"
+        );
+      } else {
+        onToast?.(
+          tr(
+            "theme.languageSavedWaitCdp",
+            "已保存主窗口语言为「{lang}」（启用原生注入或 CDP 后自动生效）",
+            "Saved host language \"{lang}\" (auto-applies with native injection or CDP)",
+            { lang: langLabel }
+          ),
+          "info"
+        );
+      }
+    } catch (err) {
+      if (destroyed) return;
+      syncLanguageButtons(prevLang);
+      onLanguageChange?.(prevLang);
+      onToast?.(
+        err?.message ||
+          tr("theme.languageSaveFailed", "保存语言设置失败", "Failed to save language preference"),
+        "error"
+      );
+    }
+  };
+
   if (languageSelector) {
     languageSelector.querySelectorAll("[data-lang]").forEach((btn) => {
-      const onLangClick = async () => {
-        if (state.antiBanMode) return;
+      const onLangClick = () => {
         const nextLang = btn.getAttribute("data-lang");
-        if (!nextLang || nextLang === currentLang) return;
-        const prevLang = currentLang;
-        syncLanguageButtons(nextLang);
-        onLanguageChange?.(nextLang);
-        const langLabel = nextLang === "en" ? "English" : "简体中文";
-        try {
-          const res = await postJson(apiFetch, "/api/language", { language: nextLang });
-          if (destroyed) return;
-          if (res?.cdp) {
-            state.backdropStatus = {
-              ...(state.backdropStatus || {}),
-              cdp: res.cdp,
-            };
-            renderBackdropCompanion();
-          }
-          if (res?.cdp?.connected || res?.nativeHud?.hookAlive || res?.nativeHud?.alive) {
-            onToast?.(
-              tr("theme.languageSaved", "已切换 Antigravity 宿主界面为：{lang}", "Switched Antigravity host UI language to: {lang}", {
-                lang: langLabel,
-              }),
-              "success"
-            );
-          } else {
-            onToast?.(
-              tr(
-                "theme.languageSavedWaitCdp",
-                "已保存主窗口语言为「{lang}」（启用原生注入或 CDP 后自动生效）",
-                "Saved host language \"{lang}\" (auto-applies with native injection or CDP)",
-                { lang: langLabel }
-              ),
-              "info"
-            );
-          }
-        } catch (err) {
-          if (destroyed) return;
-          syncLanguageButtons(prevLang);
-          onLanguageChange?.(prevLang);
-          onToast?.(
-            err?.message ||
-              tr("theme.languageSaveFailed", "保存语言设置失败", "Failed to save language preference"),
-            "error"
-          );
-        }
+        void submitHostLanguageChange(nextLang);
       };
       btn.addEventListener("click", onLangClick);
       cleanups.push(() => btn.removeEventListener("click", onLangClick));
     });
+  }
+  if (hostLanguageSelect) {
+    const onLangSelectChange = () => {
+      void submitHostLanguageChange(hostLanguageSelect.value);
+    };
+    hostLanguageSelect.addEventListener("change", onLangSelectChange);
+    cleanups.push(() => hostLanguageSelect.removeEventListener("change", onLangSelectChange));
   }
 
   return {
@@ -3527,8 +3678,13 @@ export function createThemeStudio({
       if (typeof prefs?.liteMode === "boolean") {
         state.liteMode = prefs.liteMode;
       }
+      if (prefs?.hostI18n && typeof prefs.hostI18n === "object") {
+        hostI18nState = { ...hostI18nState, ...prefs.hostI18n };
+      }
       if (prefs?.language) {
         syncLanguageButtons(prefs.language);
+      } else {
+        renderHostLanguageUi();
       }
       if (prefs?.backdropStatus) {
         state.backdropStatus = prefs.backdropStatus;

@@ -79,7 +79,6 @@ function buildAntiBanPolicyLocal(level) {
     enabled: lvl !== "off",
     blockAccounts: lvl === "high" || lvl === "medium" || lvl === "strict",
     blockHostInject: lvl === "medium" || lvl === "strict",
-    blockProxy: lvl === "medium" || lvl === "strict",
     blockActiveQuotaRpc: lvl === "strict",
   };
 }
@@ -92,16 +91,6 @@ export function createOtherHub({
   onAntiBanModeChange,
   onToast,
 } = {}) {
-  const proxyCardEl = document.getElementById("otherProxyCard");
-  const proxyToggleInput = document.getElementById("otherProxyToggle");
-  const proxyBadgeEl = document.getElementById("otherProxyBadge");
-  const proxyBodyEl = document.getElementById("otherProxyBody");
-  const proxyUrlInput = document.getElementById("otherProxyUrlInput");
-  const proxySaveBtn = document.getElementById("otherProxySaveBtn");
-  const proxyTestBtn = document.getElementById("otherProxyTestBtn");
-  const proxyHttp1Input = document.getElementById("otherProxyHttp1Toggle");
-  const proxyHintEl = document.getElementById("otherProxyHint");
-
   const gnetBadgeEl = document.getElementById("otherGeminiNetBadge");
 
   // Notify & Mobile Webhook Push DOM
@@ -187,9 +176,6 @@ export function createOtherHub({
     : [];
 
   let translator = t;
-  let busyProxy = false;
-  let busyProxyTest = false;
-  let proxyUrlDirty = false;
   let busyAntiBan = false;
   let lastNonOffAntiBanLevel = "medium";
   let pendingDowngradeLevel = "";
@@ -213,15 +199,6 @@ export function createOtherHub({
   const state = {
     antiBanLevel: "medium",
     antiBanMode: true,
-    proxy: {
-      enabled: false,
-      mode: "auto",
-      url: "",
-      bypass: "localhost,127.0.0.1,::1",
-      forceHttp1: false,
-    },
-    proxyStatus: null,
-    proxyTest: null,
     geminiNet: {
       nodeMode: "follow",
       disableQuic: true,
@@ -277,130 +254,6 @@ export function createOtherHub({
       throw err;
     }
     return data;
-  }
-
-  function renderProxy() {
-    const proxy = state.proxy || {};
-    const ps = state.proxyStatus || {};
-    const abPolicy = buildAntiBanPolicyLocal(state.antiBanLevel);
-    const antiBanLocked = abPolicy.blockProxy;
-    const enabled = !antiBanLocked && proxy.enabled !== false;
-
-    if (proxyToggleInput) {
-      proxyToggleInput.checked = enabled;
-      proxyToggleInput.disabled = busyProxy || antiBanLocked;
-      proxyToggleInput.setAttribute("aria-checked", String(enabled));
-    }
-    if (proxyCardEl) {
-      proxyCardEl.classList.toggle("is-proxy-active", enabled);
-      proxyCardEl.classList.toggle("is-disabled", !enabled);
-      proxyCardEl.classList.toggle("is-antiban-locked", antiBanLocked);
-      if (antiBanLocked) {
-        proxyCardEl.setAttribute(
-          "data-antiban-lock-tip",
-          tr(
-            "other.antiBanLockTipProxy",
-            "当前防封等级已禁用免 TUN 代理，请前往「其他」页修改防封模式等级（调低至「仅禁高危」或关闭）后才可使用。"
-          )
-        );
-      } else {
-        proxyCardEl.removeAttribute("data-antiban-lock-tip");
-      }
-    }
-    if (proxyBodyEl) {
-      proxyBodyEl.hidden = !enabled;
-    }
-    if (proxyUrlInput && !proxyUrlDirty && document.activeElement !== proxyUrlInput) {
-      proxyUrlInput.value = typeof proxy.url === "string" ? proxy.url : "";
-    }
-    if (proxyUrlInput) {
-      proxyUrlInput.disabled = busyProxy || antiBanLocked;
-    }
-    if (proxyHttp1Input) {
-      proxyHttp1Input.checked = Boolean(proxy.forceHttp1);
-      proxyHttp1Input.disabled = busyProxy || antiBanLocked;
-    }
-    if (proxySaveBtn) {
-      proxySaveBtn.disabled = busyProxy || antiBanLocked;
-      proxySaveBtn.textContent = busyProxy
-        ? tr("other.slWorking", "处理中…")
-        : tr("other.proxySaveBtn", "保存");
-    }
-    if (proxyTestBtn) {
-      proxyTestBtn.disabled = busyProxyTest || busyProxy || antiBanLocked;
-      proxyTestBtn.textContent = busyProxyTest
-        ? tr("other.proxyTesting", "测速中…")
-        : tr("other.proxyTestBtn", "测速");
-    }
-
-    if (proxyBadgeEl) {
-      const runtimeState = ps.state || (enabled ? "on" : "disabled");
-      if (antiBanLocked) {
-        proxyBadgeEl.className = "other-status-pill is-off";
-        proxyBadgeEl.textContent = tr("other.antiBanLockedBadge", "防封禁用");
-        proxyBadgeEl.title = tr("other.proxyHintAntiBan", "防封模式已禁止代理注入（可直接使用系统代理）");
-      } else if (!enabled || runtimeState === "disabled") {
-        proxyBadgeEl.className = "other-status-pill is-off";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeOff", "已关闭");
-        proxyBadgeEl.title = "";
-      } else if (runtimeState === "active") {
-        proxyBadgeEl.className = "other-status-pill is-on";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeLive", "已生效");
-        proxyBadgeEl.title = ps.effectiveUrl || "";
-      } else if (runtimeState === "partial_restart") {
-        proxyBadgeEl.className = "other-status-pill is-info";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeRestart", "重启全生效");
-        proxyBadgeEl.title = "窗口流量已热切换，重启 Antigravity 后语言服务同步生效";
-      } else if (runtimeState === "needs_restart") {
-        proxyBadgeEl.className = "other-status-pill is-warn";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeNeedsRestart", "重启生效");
-        proxyBadgeEl.title = "配置已写入，重启 Antigravity 后生效";
-      } else if (runtimeState === "auto_direct") {
-        proxyBadgeEl.className = "other-status-pill is-muted";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeDirect", "自动直连");
-        proxyBadgeEl.title = "未检测到系统代理，当前直连";
-      } else {
-        proxyBadgeEl.className = "other-status-pill is-on";
-        proxyBadgeEl.textContent = tr("other.proxyBadgeOn", "已开启");
-        proxyBadgeEl.title = "";
-      }
-    }
-
-    if (proxyHintEl) {
-      proxyHintEl.classList.remove("is-ok", "is-err", "is-warn");
-      if (antiBanLocked) {
-        proxyHintEl.textContent = tr("other.proxyHintAntiBan", "防封模式已禁止代理注入（可直接使用系统代理）");
-        proxyHintEl.title = proxyHintEl.textContent;
-      } else if (state.proxyTest) {
-        const res = state.proxyTest;
-        if (res.ok) {
-          proxyHintEl.classList.add("is-ok");
-          const ms = Number(res.latencyMs) || 0;
-          proxyHintEl.textContent = `✓ 隧道正常 · ${ms}ms`;
-          proxyHintEl.title = `${res.url || ""} → ${res.target || ""}`;
-        } else {
-          proxyHintEl.classList.add("is-err");
-          proxyHintEl.textContent = `✕ ${res.error || "连接失败"}`;
-          proxyHintEl.title = res.error || "";
-        }
-      } else if (!enabled) {
-        proxyHintEl.textContent = tr("other.proxyHintOff", "已关闭免 TUN 代理");
-        proxyHintEl.title = "";
-      } else if (ps.source === "custom" && ps.effectiveUrl) {
-        const suffix = ps.needsRestart ? " · 重启生效" : "";
-        if (ps.needsRestart) proxyHintEl.classList.add("is-warn");
-        proxyHintEl.textContent = `${ps.effectiveUrl}${suffix}`;
-        proxyHintEl.title = proxyHintEl.textContent;
-      } else if (ps.source === "system" && ps.effectiveUrl) {
-        const suffix = ps.needsRestart ? " · 重启生效" : "";
-        if (ps.needsRestart) proxyHintEl.classList.add("is-warn");
-        proxyHintEl.textContent = `系统代理 ${ps.effectiveUrl}${suffix}`;
-        proxyHintEl.title = proxyHintEl.textContent;
-      } else {
-        proxyHintEl.textContent = tr("other.proxyHintDirect", "未开系统代理，当前直连");
-        proxyHintEl.title = "留空将自动跟随系统代理；也可手动填写 http:// 或 socks5:// 地址实现纯独立代理";
-      }
-    }
   }
 
   function renderNotifyAndAudit() {
@@ -481,7 +334,6 @@ export function createOtherHub({
   }
 
   function render() {
-    renderProxy();
     renderGeminiNet();
     renderNotifyAndAudit();
     const abPolicy = buildAntiBanPolicyLocal(state.antiBanLevel);
@@ -525,7 +377,6 @@ export function createOtherHub({
       const blocked =
         (kind === "accounts" && abPolicy.blockAccounts) ||
         (kind === "hostInject" && abPolicy.blockHostInject) ||
-        (kind === "proxy" && abPolicy.blockProxy) ||
         (kind === "quotaRpc" && abPolicy.blockActiveQuotaRpc);
       tag.classList.toggle("is-blocked", blocked);
     });
@@ -533,17 +384,17 @@ export function createOtherHub({
       if (abPolicy.level === "high") {
         antiBanNoteEl.textContent = tr(
           "other.antiBanNoteHigh",
-          "仅禁高危：已灰显禁用多账号 OAuth/切号，保留原生壁纸、状态栏、免 TUN 代理与本机额度。"
+          "仅禁高危：已灰显禁用多账号 OAuth/切号，保留原生壁纸、状态栏与本机额度。"
         );
       } else if (abPolicy.level === "medium") {
         antiBanNoteEl.textContent = tr(
           "other.antiBanNoteMedium",
-          "禁中高危：已禁多账号、宿主注入与免 TUN 代理，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。"
+          "禁中高危：已禁多账号与宿主注入，自动还原原版 app.asar 并切至贴背透明/旧版浮窗，保留本机官方额度。"
         );
       } else if (abPolicy.level === "strict") {
         antiBanNoteEl.textContent = tr(
           "other.antiBanNoteStrict",
-          "极致防封：全面禁用多账号、宿主注入、免 TUN 代理与主动额度 RPC，仅保留官方 CLI statusLine 被动同步与纯本地功能。"
+          "极致防封：全面禁用多账号、宿主注入与主动额度 RPC，仅保留官方 CLI statusLine 被动同步与纯本地功能。"
         );
       } else {
         antiBanNoteEl.textContent = tr(
@@ -795,12 +646,12 @@ export function createOtherHub({
         lowRisk: false,
       });
     }
-    if ((fromPolicy.blockHostInject && !toPolicy.blockHostInject) || (fromPolicy.blockProxy && !toPolicy.blockProxy)) {
+    if (fromPolicy.blockHostInject && !toPolicy.blockHostInject) {
       clauses.push({
         title: tr("other.antiBanClause6bTitle", "条款 6(b) · 修改或介入官方运行时"),
         desc: tr(
           "other.antiBanClause6bDesc",
-          "解锁 app.asar 持久注入（原生壁纸 / 输入框状态栏 / 免 TUN 代理）、CDP 调试注入与主窗口汉化。官方白名单仅适用于未修改的官方客户端。"
+          "解锁 app.asar 持久注入（原生壁纸 / 输入框状态栏 / 官方多语言）、CDP 调试注入与主窗口汉化。官方白名单仅适用于未修改的官方客户端。"
         ),
         lowRisk: false,
       });
@@ -893,12 +744,6 @@ export function createOtherHub({
       if (persistedLevel !== "off") {
         lastNonOffAntiBanLevel = persistedLevel;
       }
-      if (res?.proxy && typeof res.proxy === "object") {
-        state.proxy = { ...state.proxy, ...res.proxy };
-      }
-      if (res?.proxyStatus && typeof res.proxyStatus === "object") {
-        state.proxyStatus = res.proxyStatus;
-      }
       if (typeof res?.quotaQueryEnabled === "boolean") {
         state.quotaQueryEnabled = res.quotaQueryEnabled;
       }
@@ -913,14 +758,14 @@ export function createOtherHub({
         onToast?.(
           queuedInstallRestart
             ? tr("other.toastAntiBanHighRestart", "已切回「仅禁高危」并恢复原设置；重启一次 Antigravity 即可恢复原生注入")
-            : tr("other.toastAntiBanHigh", "防封已设为「仅禁高危」：多账号切号已禁用，壁纸/代理/额度保持可用"),
+            : tr("other.toastAntiBanHigh", "防封已设为「仅禁高危」：多账号切号已禁用，壁纸与本机额度保持可用"),
           "success"
         );
       } else if (persistedLevel === "medium") {
         onToast?.(
           queuedRestoreRestart
             ? tr("other.toastAntiBanMediumRestart", "防封已设为「禁中高危」；请重启一次 Antigravity 完成原版 app.asar 还原")
-            : tr("other.toastAntiBanMedium", "防封已设为「禁中高危」：已禁多账号、宿主注入与免 TUN 代理，保留本机官方额度"),
+            : tr("other.toastAntiBanMedium", "防封已设为「禁中高危」：已禁多账号与宿主注入，保留本机官方额度"),
           "success"
         );
       } else if (persistedLevel === "strict") {
@@ -1062,149 +907,6 @@ export function createOtherHub({
       busyLite = false;
       render();
     }
-  }
-
-  async function saveProxyPatch(patch, { successToast = "" } = {}) {
-    if (busyProxy || destroyed || buildAntiBanPolicyLocal(state.antiBanLevel).blockProxy) return false;
-    busyProxy = true;
-    state.proxyTest = null;
-    render();
-    try {
-      const res = await requestJson("/api/preferences/proxy", {
-        method: "POST",
-        body: JSON.stringify(patch),
-      });
-      if (destroyed) return false;
-      if (res?.proxy && typeof res.proxy === "object") {
-        state.proxy = { ...state.proxy, ...res.proxy };
-      }
-      if (res?.proxyStatus && typeof res.proxyStatus === "object") {
-        state.proxyStatus = res.proxyStatus;
-      }
-      if (Object.prototype.hasOwnProperty.call(patch, "url")) {
-        proxyUrlDirty = false;
-      }
-      const needRestartSuffix = state.proxyStatus?.needsRestart ? "（重启 Antigravity 后完全生效）" : "";
-      if (successToast) {
-        onToast?.(`${successToast}${needRestartSuffix}`, "success");
-      }
-      return true;
-    } catch (err) {
-      if (destroyed) return false;
-      render();
-      onToast?.(err?.message || tr("other.toastProxyFailed", "保存免 TUN 代理设置失败"), "error");
-      return false;
-    } finally {
-      busyProxy = false;
-      render();
-    }
-  }
-
-  async function handleToggleProxy() {
-    if (!proxyToggleInput || busyProxy || destroyed) return;
-    const nextEnabled = Boolean(proxyToggleInput.checked);
-    await saveProxyPatch(
-      { enabled: nextEnabled },
-      {
-        successToast: nextEnabled
-          ? tr("other.toastProxyEnabled", "已开启免 TUN 代理")
-          : tr("other.toastProxyDisabled", "已关闭免 TUN 代理"),
-      }
-    );
-  }
-
-  async function handleSaveProxyUrl() {
-    if (busyProxy || destroyed) return;
-    const rawUrl = proxyUrlInput ? proxyUrlInput.value.trim() : "";
-    const forceHttp1 = proxyHttp1Input ? Boolean(proxyHttp1Input.checked) : Boolean(state.proxy?.forceHttp1);
-    await saveProxyPatch(
-      { enabled: true, url: rawUrl, forceHttp1 },
-      {
-        successToast: rawUrl
-          ? tr("other.toastProxySavedCustom", "已保存独立代理地址")
-          : tr("other.toastProxySavedAuto", "已切换为自动识别系统代理"),
-      }
-    );
-  }
-
-  async function handleToggleProxyHttp1() {
-    if (!proxyHttp1Input || busyProxy || destroyed) return;
-    const nextHttp1 = Boolean(proxyHttp1Input.checked);
-    await saveProxyPatch(
-      { forceHttp1: nextHttp1 },
-      {
-        successToast: nextHttp1
-          ? tr("other.toastProxyHttp1On", "已开启强制 HTTP/1.1（修复 Go HTTP/2 EOF）")
-          : tr("other.toastProxyHttp1Off", "已恢复默认 HTTP/2"),
-      }
-    );
-  }
-
-  async function handleTestProxy() {
-    if (busyProxyTest || busyProxy || destroyed || buildAntiBanPolicyLocal(state.antiBanLevel).blockProxy) return;
-    busyProxyTest = true;
-    state.proxyTest = null;
-    render();
-    try {
-      const rawUrl = proxyUrlInput ? proxyUrlInput.value.trim() : "";
-      const res = await requestJson("/api/proxy/test", {
-        method: "POST",
-        body: JSON.stringify({ url: rawUrl }),
-      });
-      if (destroyed) return;
-      state.proxyTest = res;
-      if (res?.ok) {
-        onToast?.(`代理隧道畅通（${res.latencyMs || 0}ms）`, "success");
-      } else {
-        onToast?.(res?.error || tr("other.toastProxyTestFailed", "代理连通测试失败"), "error");
-      }
-    } catch (err) {
-      if (destroyed) return;
-      state.proxyTest = { ok: false, error: err?.message || "代理连通测试失败" };
-      onToast?.(err?.message || tr("other.toastProxyTestFailed", "代理连通测试失败"), "error");
-    } finally {
-      busyProxyTest = false;
-      render();
-    }
-  }
-
-  if (proxyToggleInput) {
-    const onProxyToggle = () => void handleToggleProxy();
-    proxyToggleInput.addEventListener("change", onProxyToggle);
-    cleanups.push(() => proxyToggleInput.removeEventListener("change", onProxyToggle));
-  }
-  if (proxyUrlInput) {
-    const onUrlInput = () => {
-      proxyUrlDirty = true;
-      state.proxyTest = null;
-    };
-    const onUrlKeyDown = (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        void handleSaveProxyUrl();
-      }
-    };
-    proxyUrlInput.addEventListener("input", onUrlInput);
-    proxyUrlInput.addEventListener("keydown", onUrlKeyDown);
-    cleanups.push(() => {
-      proxyUrlInput.removeEventListener("input", onUrlInput);
-      proxyUrlInput.removeEventListener("keydown", onUrlKeyDown);
-    });
-  }
-  if (proxySaveBtn) {
-    const onSaveClick = () => void handleSaveProxyUrl();
-    proxySaveBtn.addEventListener("click", onSaveClick);
-    cleanups.push(() => proxySaveBtn.removeEventListener("click", onSaveClick));
-  }
-  if (proxyTestBtn) {
-    const onTestClick = () => void handleTestProxy();
-    proxyTestBtn.addEventListener("click", onTestClick);
-    cleanups.push(() => proxyTestBtn.removeEventListener("click", onTestClick));
-  }
-  if (proxyHttp1Input) {
-    const onHttp1Change = () => void handleToggleProxyHttp1();
-    proxyHttp1Input.addEventListener("change", onHttp1Change);
-    cleanups.push(() => proxyHttp1Input.removeEventListener("change", onHttp1Change));
   }
 
   function renderGeminiNet() {
@@ -1953,12 +1655,6 @@ export function createOtherHub({
             ...(prefs.notify.events || {}),
           },
         };
-      }
-      if (prefs.proxy && typeof prefs.proxy === "object") {
-        state.proxy = { ...state.proxy, ...prefs.proxy };
-      }
-      if (prefs.proxyStatus && typeof prefs.proxyStatus === "object") {
-        state.proxyStatus = prefs.proxyStatus;
       }
       if (prefs.geminiNet && typeof prefs.geminiNet === "object") {
         state.geminiNet = { ...state.geminiNet, ...prefs.geminiNet };
