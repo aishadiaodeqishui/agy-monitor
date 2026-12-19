@@ -432,3 +432,203 @@ test('applyPluginUpdate preserves hooks.json toggles and refreshes managed Boost
   assert.equal(nextHooks['agy-danger-guard'].enabled, true);
   assert.equal(nextHooks['agy-mastery-self-summary'].enabled, false);
 });
+
+test('checkForUpdates and listOfficialReleases fall back cleanly when api.github.com is rate-limited (403/429)', async (t) => {
+  const { pluginRoot, paths } = makeFakePluginEnv(t);
+  fs.writeFileSync(path.join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'agy-monitor', version: '1.6.2' }));
+
+  // 1) api.github.com returns 403 rate limit -> web releases/latest 302 Location fallback succeeds
+  const fetchWebRedirect = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://api.github.com/')) {
+      return { ok: false, status: 403, json: async () => ({ message: 'API rate limit exceeded' }) };
+    }
+    if (u === 'https://github.com/aishadiaodeqishui/agy-monitor/releases/latest') {
+      return {
+        ok: false,
+        status: 302,
+        headers: { location: 'https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.3' },
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const webRes = await checkForUpdates(paths, { force: true, fetchImpl: fetchWebRedirect, nowMs: 100000 });
+  assert.equal(webRes.ok, true);
+  assert.equal(webRes.hasUpdate, true);
+  assert.equal(webRes.remoteVersion, '1.6.3');
+  assert.equal(webRes.fallbackSource, 'github-web-release');
+
+  // Same version -> no false update
+  fs.writeFileSync(path.join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'agy-monitor', version: '1.6.3' }));
+  const sameWebRes = await checkForUpdates(paths, { force: true, fetchImpl: fetchWebRedirect, nowMs: 100100 });
+  assert.equal(sameWebRes.ok, true);
+  assert.equal(sameWebRes.hasUpdate, false);
+
+  // 2) api.github.com returns 429 & web release unavailable -> raw.githubusercontent.com plugin.json fallback succeeds
+  const fetchRawManifest = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://api.github.com/')) {
+      return { ok: false, status: 429, json: async () => ({}) };
+    }
+    if (u === 'https://raw.githubusercontent.com/aishadiaodeqishui/agy-monitor/main/plugin.json') {
+      return { ok: true, status: 200, json: async () => ({ name: 'agy-monitor', version: '1.6.4' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const rawRes = await checkForUpdates(paths, { force: true, fetchImpl: fetchRawManifest, nowMs: 100200 });
+  assert.equal(rawRes.ok, true);
+  assert.equal(rawRes.hasUpdate, true);
+  assert.equal(rawRes.remoteVersion, '1.6.4');
+  assert.equal(rawRes.fallbackSource, 'raw-manifest');
+
+  // 3) commits/main succeeds (200) while releases/latest API is 403 -> uses web 302 tag instead of false SHA update
+  fs.writeFileSync(path.join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'agy-monitor', version: '1.6.3' }));
+  const fetchMixedApi = async (url) => {
+    const u = String(url);
+    if (u.includes('/commits/main')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sha: 'fffffff999999999999999999999999999999999',
+          commit: { message: 'docs: typo', committer: { date: '2026-12-17T12:00:00Z' } },
+        }),
+      };
+    }
+    if (u.includes('api.github.com/') && u.includes('/releases/latest')) {
+      return { ok: false, status: 403, json: async () => ({}) };
+    }
+    if (u === 'https://github.com/aishadiaodeqishui/agy-monitor/releases/latest') {
+      return {
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.3' }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const mixedRes = await checkForUpdates(paths, { force: true, fetchImpl: fetchMixedApi, nowMs: 100300 });
+  assert.equal(mixedRes.ok, true);
+  assert.equal(mixedRes.remoteVersion, '1.6.3');
+  assert.equal(mixedRes.hasUpdate, false);
+
+  // 4) All endpoints fail on rate limit -> preserves rate-limit error message
+  const fetchAllRateLimited = async (url) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      return { ok: false, status: 403, json: async () => ({}) };
+    }
+    return { ok: false, status: 503, json: async () => ({}) };
+  };
+
+  const errRes = await checkForUpdates(paths, { force: true, fetchImpl: fetchAllRateLimited, nowMs: 100400 });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error, 'GitHub 接口限流，请稍后再试');
+
+  // 5) listOfficialReleases falls back to releases.atom when /releases API returns 403
+  const sampleAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.6.3</id>
+    <updated>2026-12-17T03:44:10Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.3"/>
+    <title>v1.6.3 - Release &amp; Fix</title>
+    <content type="html">&lt;h3&gt;主要更新&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;零解包&lt;/strong&gt;：支持 &lt;code&gt;15&lt;/code&gt; 种语言&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.6.2</id>
+    <updated>2026-12-13T10:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.2"/>
+    <title>v1.6.2</title>
+    <content type="html">&lt;p&gt;Bug fixes&lt;/p&gt;</content>
+  </entry>
+</feed>`;
+
+  const fetchAtomFallback = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://api.github.com/')) {
+      return { ok: false, status: 403, json: async () => ({}) };
+    }
+    if (u === 'https://github.com/aishadiaodeqishui/agy-monitor/releases.atom') {
+      return { ok: true, status: 200, text: async () => sampleAtom };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const relRes = await listOfficialReleases(paths, { force: true, fetchImpl: fetchAtomFallback, nowMs: 100500 });
+  assert.equal(relRes.ok, true);
+  assert.deepEqual(
+    relRes.releases.map((r) => ({ version: r.version, date: r.date, title: r.title })),
+    [
+      { version: '1.6.3', date: '2026-12-17', title: 'v1.6.3 - Release & Fix' },
+      { version: '1.6.2', date: '2026-12-13', title: 'v1.6.2' },
+    ],
+  );
+  assert.match(relRes.releases[0].body, /\*\*零解包\*\*：支持 `15` 种语言/);
+
+  // 6) applyPluginUpdate succeeds via codeload + web fallback even when api.github.com returns 403
+  const { root: updRoot, pluginRoot: updPluginRoot, paths: updPaths } = makeFakePluginEnv(t);
+  fs.writeFileSync(path.join(updPluginRoot, 'plugin.json'), JSON.stringify({ name: 'agy-monitor', version: '1.6.2' }));
+
+  const stageDir = path.join(updRoot, 'stage-ratelimit', 'agy-monitor-1.6.3');
+  fs.mkdirSync(path.join(stageDir, 'hooks'), { recursive: true });
+  fs.mkdirSync(path.join(stageDir, 'rules'), { recursive: true });
+  fs.mkdirSync(path.join(stageDir, 'assets'), { recursive: true });
+  fs.mkdirSync(path.join(stageDir, 'sidecars', 'agy_monitor'), { recursive: true });
+  fs.writeFileSync(path.join(stageDir, 'plugin.json'), JSON.stringify({ name: 'agy-monitor', version: '1.6.3' }));
+  fs.writeFileSync(path.join(stageDir, 'hooks.json'), '{}');
+  fs.writeFileSync(path.join(stageDir, 'hooks', 'mastery_summary_hook.mjs'), '// hook v1.6.3\n');
+  fs.writeFileSync(path.join(stageDir, 'rules', 'AGENTS.md'), '# Upstream\n');
+  fs.writeFileSync(path.join(stageDir, 'sidecars', 'agy_monitor', 'sidecar.json'), '{}');
+  fs.writeFileSync(path.join(stageDir, 'sidecars', 'agy_monitor', 'main.mjs'), '// main v1.6.3\n');
+  fs.writeFileSync(path.join(stageDir, 'assets', 'payload.bin'), crypto.randomBytes(18 * 1024));
+
+  const zipPath = path.join(updRoot, 'ratelimit-1.6.3.zip');
+  if (process.platform === 'win32') {
+    await execFileAsync('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Compress-Archive -Path '${stageDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
+    ]);
+  } else {
+    await execFileAsync('python3', ['-m', 'zipfile', '-c', zipPath, 'agy-monitor-1.6.3'], {
+      cwd: path.join(updRoot, 'stage-ratelimit'),
+    });
+  }
+  const zipBytes = fs.readFileSync(zipPath);
+
+  const fetchUpdateUnderRateLimit = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://api.github.com/')) {
+      return { ok: false, status: 403, json: async () => ({}) };
+    }
+    if (u === 'https://github.com/aishadiaodeqishui/agy-monitor/releases/latest') {
+      return {
+        ok: false,
+        status: 302,
+        headers: { location: 'https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.3' },
+      };
+    }
+    if (u.includes('/zip/refs/heads/main')) {
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const updRes = await applyPluginUpdate(updPaths, {
+    fetchImpl: fetchUpdateUnderRateLimit,
+    ensureBackdropFn: async () => ({ compiled: false }),
+    nowMs: 100600,
+  });
+  assert.equal(updRes.ok, true);
+  assert.equal(updRes.version, '1.6.3');
+  assert.equal(updRes.status.hasUpdate, false);
+  assert.equal(fs.readFileSync(path.join(updPluginRoot, 'sidecars', 'agy_monitor', 'main.mjs'), 'utf8'), '// main v1.6.3\n');
+});

@@ -25,6 +25,9 @@ export const REPO_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;
 const GITHUB_COMMIT_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/commits/main`;
 const GITHUB_RELEASE_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 const GITHUB_RELEASES_LIST_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=30`;
+const GITHUB_RELEASE_LATEST_WEB_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+const GITHUB_RELEASES_ATOM_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases.atom`;
+const GITHUB_RAW_MANIFEST_URL = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/main/plugin.json`;
 const GITHUB_ARCHIVE_ZIP_URL = `https://codeload.github.com/${REPO_OWNER}/${REPO_NAME}/zip/refs/heads/main`;
 
 function buildTagArchiveZipUrl(cleanSemver) {
@@ -205,6 +208,150 @@ async function fetchJsonWithTimeout(fetchImpl, url, timeoutMs = 7000) {
   }
 }
 
+function readHeaderValue(headers, name) {
+  if (!headers) return '';
+  if (typeof headers.get === 'function') {
+    return headers.get(name) || '';
+  }
+  const target = String(name || '').toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === target) {
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    }
+  }
+  return '';
+}
+
+function decodeXmlEntities(raw) {
+  return String(raw || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = Number(num);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&amp;/g, '&');
+}
+
+function atomHtmlToReleaseBody(rawContent) {
+  const html = decodeXmlEntities(rawContent);
+  return html
+    .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, inner) => `**${inner.replace(/<[^>]+>/g, '').trim()}**`)
+    .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => `\`${inner.replace(/<[^>]+>/g, '')}\``)
+    .replace(/<h[1-6][^>]*>/gi, '\n## ')
+    .replace(/<\/h[1-6]>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<\/li>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?(?:p|ul|ol|div|blockquote)[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function parseReleasesAtom(xmlText) {
+  const text = String(xmlText || '');
+  if (!text.includes('<entry>')) return [];
+  const releases = [];
+  const seen = new Set();
+  const entryRe = /<entry>([\s\S]*?)<\/entry>/gi;
+  let m;
+  while ((m = entryRe.exec(text)) !== null) {
+    const entry = m[1];
+    const linkMatch = entry.match(/<link[^>]+href=["']([^"']+)["']/i);
+    const idMatch = entry.match(/<id>([\s\S]*?)<\/id>/i);
+    const tagMatch =
+      (linkMatch?.[1] || '').match(/\/releases\/tag\/([^/?#]+)/i) ||
+      (idMatch?.[1] || '').match(/\/(v?\d+\.\d+\.\d+)$/i);
+    const version = parseStrictSemver(tagMatch?.[1] || '');
+    if (!version || seen.has(version)) continue;
+    seen.add(version);
+
+    const titleRaw = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
+    const updatedRaw = entry.match(/<updated[^>]*>([\s\S]*?)<\/updated>/i)?.[1] || '';
+    const contentRaw = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i)?.[1] || '';
+    const publishedAt = decodeXmlEntities(updatedRaw).trim();
+    const title = decodeXmlEntities(titleRaw).trim() || `v${version}`;
+    const body = atomHtmlToReleaseBody(contentRaw);
+
+    releases.push({
+      version,
+      tag: `v${version}`,
+      date: publishedAt ? publishedAt.slice(0, 10) : '',
+      title,
+      body,
+      publishedAt,
+    });
+  }
+  releases.sort((a, b) => compareSemver(b.version, a.version));
+  return releases;
+}
+
+async function fetchWebLatestReleaseTag(fetchImpl, timeoutMs = 6000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(GITHUB_RELEASE_LATEST_WEB_URL, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/html',
+        'User-Agent': 'agy-monitor-updater',
+      },
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    const loc = readHeaderValue(res?.headers, 'location') || String(res?.url || '');
+    const match = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+)(?:[/?#]|$)/i);
+    return match ? parseStrictSemver(match[1]) : '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchRawManifestVersion(fetchImpl, timeoutMs = 6000) {
+  try {
+    const res = await fetchJsonWithTimeout(fetchImpl, GITHUB_RAW_MANIFEST_URL, timeoutMs);
+    if (!res.ok || !res.data || typeof res.data !== 'object') return '';
+    return parseStrictSemver(res.data.version);
+  } catch {
+    return '';
+  }
+}
+
+async function fetchTextWithTimeout(fetchImpl, url, accept = 'application/atom+xml,text/xml', timeoutMs = 7000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Accept: accept,
+        'User-Agent': 'agy-monitor-updater',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, text: '' };
+    }
+    const text = typeof res.text === 'function' ? await res.text() : '';
+    return { ok: true, status: res.status, text };
+  } catch {
+    return { ok: false, status: 502, text: '' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Check GitHub main branch & latest release against local installed state.
  */
@@ -237,7 +384,37 @@ export async function checkForUpdates(
       fetchJsonWithTimeout(fetchImpl, GITHUB_RELEASE_API, 6000).catch(() => ({ ok: false, data: null })),
     ]);
 
+    const apiReleaseTag =
+      releaseRes?.ok && typeof releaseRes.data?.tag_name === 'string'
+        ? releaseRes.data.tag_name.trim().replace(/^v/i, '')
+        : '';
+
     if (!commitRes.ok || !commitRes.data?.sha) {
+      // Fallback to non-API GitHub endpoints (exempt from api.github.com 60 req/h unauthenticated IP quota)
+      const [webReleaseTag, rawManifestVersion] = await Promise.all([
+        apiReleaseTag ? Promise.resolve('') : fetchWebLatestReleaseTag(fetchImpl, 6000),
+        fetchRawManifestVersion(fetchImpl, 6000),
+      ]);
+      const fallbackVersion = webReleaseTag || apiReleaseTag || rawManifestVersion;
+      if (fallbackVersion) {
+        const payload = {
+          ok: true,
+          repoUrl: REPO_URL,
+          currentVersion: local.currentVersion,
+          localSha: local.localSha,
+          remoteVersion: fallbackVersion,
+          remoteSha: '',
+          remoteFullSha: '',
+          remoteDate: '',
+          remoteMessage: '通过 GitHub 免限流通道检测到最新版本',
+          hasUpdate: compareSemver(fallbackVersion, local.currentVersion) > 0,
+          fallbackSource: webReleaseTag ? 'github-web-release' : apiReleaseTag ? 'github-release-api' : 'raw-manifest',
+          checkedAtMs: nowMs,
+        };
+        checkCache.set(cacheKey, payload);
+        return payload;
+      }
+
       const rateLimited = commitRes.status === 403 || commitRes.status === 429;
       return {
         ok: false,
@@ -259,10 +436,10 @@ export async function checkForUpdates(
     const rawMsg = String(commitRes.data?.commit?.message || '').trim();
     const remoteMessage = rawMsg.split(/\r?\n/)[0].slice(0, 120);
 
-    const releaseTag =
-      releaseRes?.ok && typeof releaseRes.data?.tag_name === 'string'
-        ? releaseRes.data.tag_name.trim().replace(/^v/i, '')
-        : '';
+    let releaseTag = apiReleaseTag;
+    if (!releaseTag && (releaseRes?.status === 403 || releaseRes?.status === 429)) {
+      releaseTag = await fetchWebLatestReleaseTag(fetchImpl, 6000);
+    }
     const remoteVersion = releaseTag || local.currentVersion;
 
     let hasUpdate = false;
@@ -386,7 +563,36 @@ export async function listOfficialReleases(
 
   try {
     const res = await fetchJsonWithTimeout(fetchImpl, GITHUB_RELEASES_LIST_API, 7000);
-    if (!res.ok || !Array.isArray(res.data)) {
+    let releases = [];
+    let apiSucceeded = false;
+    if (res.ok && Array.isArray(res.data)) {
+      apiSucceeded = true;
+      const seen = new Set();
+      for (const rel of res.data) {
+        if (!rel || rel.draft) continue;
+        const version = parseStrictSemver(rel.tag_name);
+        if (!version || seen.has(version)) continue;
+        seen.add(version);
+        const publishedAt = typeof rel.published_at === 'string' ? rel.published_at : '';
+        const date = publishedAt ? publishedAt.slice(0, 10) : '';
+        releases.push({
+          version,
+          tag: `v${version}`,
+          date,
+          title: typeof rel.name === 'string' ? rel.name.trim() : `v${version}`,
+          body: typeof rel.body === 'string' ? rel.body : '',
+          publishedAt,
+        });
+      }
+      releases.sort((a, b) => compareSemver(b.version, a.version));
+    } else {
+      const atomRes = await fetchTextWithTimeout(fetchImpl, GITHUB_RELEASES_ATOM_URL);
+      if (atomRes.ok && atomRes.text) {
+        releases = parseReleasesAtom(atomRes.text);
+      }
+    }
+
+    if (!apiSucceeded && releases.length === 0) {
       return {
         ok: false,
         currentVersion: local.currentVersion,
@@ -394,26 +600,6 @@ export async function listOfficialReleases(
         fetchedAtMs: nowMs,
       };
     }
-
-    const releases = [];
-    const seen = new Set();
-    for (const rel of res.data) {
-      if (!rel || rel.draft) continue;
-      const version = parseStrictSemver(rel.tag_name);
-      if (!version || seen.has(version)) continue;
-      seen.add(version);
-      const publishedAt = typeof rel.published_at === 'string' ? rel.published_at : '';
-      const date = publishedAt ? publishedAt.slice(0, 10) : '';
-      releases.push({
-        version,
-        tag: `v${version}`,
-        date,
-        title: typeof rel.name === 'string' ? rel.name.trim() : `v${version}`,
-        body: typeof rel.body === 'string' ? rel.body : '',
-        publishedAt,
-      });
-    }
-    releases.sort((a, b) => compareSemver(b.version, a.version));
 
     const payload = {
       ok: true,
