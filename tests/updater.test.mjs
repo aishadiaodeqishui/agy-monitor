@@ -535,7 +535,7 @@ test('checkForUpdates and listOfficialReleases fall back cleanly when api.github
     <updated>2026-12-17T03:44:10Z</updated>
     <link rel="alternate" type="text/html" href="https://github.com/aishadiaodeqishui/agy-monitor/releases/tag/v1.6.3"/>
     <title>v1.6.3 - Release &amp; Fix</title>
-    <content type="html">&lt;h3&gt;主要更新&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;零解包&lt;/strong&gt;：支持 &lt;code&gt;15&lt;/code&gt; 种语言&lt;/li&gt;&lt;/ul&gt;</content>
+    <content type="html">&lt;h3&gt;主要更新&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;零解包&lt;/strong&gt;：支持 &lt;code&gt;15&lt;/code&gt; 种语言 &lt;code&gt;/i18n/&amp;lt;locale&amp;gt;.json&lt;/code&gt; &amp;amp; 安全热切&lt;/li&gt;&lt;/ul&gt;&lt;blockquote&gt;保留引用&lt;/blockquote&gt;&lt;p&gt;第1行&lt;br/&gt;&lt;b&gt;加粗&lt;/b&gt;&amp;#9999999;&lt;/p&gt;</content>
   </entry>
   <entry>
     <id>tag:github.com,2008:Repository/1/v1.6.2</id>
@@ -566,7 +566,9 @@ test('checkForUpdates and listOfficialReleases fall back cleanly when api.github
       { version: '1.6.2', date: '2026-12-13', title: 'v1.6.2' },
     ],
   );
-  assert.match(relRes.releases[0].body, /\*\*零解包\*\*：支持 `15` 种语言/);
+  assert.match(relRes.releases[0].body, /\*\*零解包\*\*：支持 `15` 种语言 `\/i18n\/<locale>\.json` & 安全热切/);
+  assert.match(relRes.releases[0].body, /保留引用/);
+  assert.match(relRes.releases[0].body, /第1行\n\*\*加粗\*\*/);
 
   // 6) applyPluginUpdate succeeds via codeload + web fallback even when api.github.com returns 403
   const { root: updRoot, pluginRoot: updPluginRoot, paths: updPaths } = makeFakePluginEnv(t);

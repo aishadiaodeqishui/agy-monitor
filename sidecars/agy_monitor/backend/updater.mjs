@@ -231,27 +231,28 @@ function decodeXmlEntities(raw) {
     .replace(/&nbsp;/g, ' ')
     .replace(/&#(\d+);/g, (_, num) => {
       const code = Number(num);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     })
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
     })
     .replace(/&amp;/g, '&');
 }
 
 function atomHtmlToReleaseBody(rawContent) {
   const html = decodeXmlEntities(rawContent);
-  return html
-    .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, inner) => `**${inner.replace(/<[^>]+>/g, '').trim()}**`)
-    .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, inner) => `\`${inner.replace(/<[^>]+>/g, '')}\``)
-    .replace(/<h[1-6][^>]*>/gi, '\n## ')
+  const stripped = html
+    .replace(/<(strong|b)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/gi, (_, __, inner) => `**${inner.replace(/<[^>]+>/g, '').trim()}**`)
+    .replace(/<code(?:\s[^>]*)?>([\s\S]*?)<\/code>/gi, (_, inner) => `\`${inner.replace(/<[^>]+>/g, '')}\``)
+    .replace(/<h[1-6](?:\s[^>]*)?>/gi, '\n## ')
     .replace(/<\/h[1-6]>/gi, '\n')
-    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<li(?:\s[^>]*)?>/gi, '\n- ')
     .replace(/<\/li>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/?(?:p|ul|ol|div|blockquote)[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<\/?(?:p|ul|ol|div|blockquote)(?:\s[^>]*)?>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeXmlEntities(stripped)
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -309,6 +310,7 @@ async function fetchWebLatestReleaseTag(fetchImpl, timeoutMs = 6000) {
       signal: controller.signal,
     });
     const loc = readHeaderValue(res?.headers, 'location') || String(res?.url || '');
+    res?.body?.cancel?.().catch?.(() => {});
     const match = loc.match(/\/releases\/tag\/(v?\d+\.\d+\.\d+)(?:[/?#]|$)/i);
     return match ? parseStrictSemver(match[1]) : '';
   } catch {
