@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildBackdropSpawnArgs } from '../sidecars/agy_monitor/backend/backdrop_manager.mjs';
+import {
+  buildBackdropSpawnArgs,
+  isBackdropCompanionNeeded,
+} from '../sidecars/agy_monitor/backend/backdrop_manager.mjs';
+import { resolvePaths } from '../sidecars/agy_monitor/backend/paths.mjs';
+import { createStorage } from '../sidecars/agy_monitor/backend/storage.mjs';
+import { createMonitorHandlers } from '../sidecars/agy_monitor/main.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BACKDROP_CS = path.resolve(__dirname, '..', 'sidecars', 'agy_monitor', 'backdrop', 'AgyBackdrop.cs');
 const BACKDROP_MGR = path.resolve(__dirname, '..', 'sidecars', 'agy_monitor', 'backend', 'backdrop_manager.mjs');
+const MAIN_MJS = path.resolve(__dirname, '..', 'sidecars', 'agy_monitor', 'main.mjs');
 
 test('AgyBackdrop.cs prevents re-entrant orphaned HUD/Backdrop windows', () => {
   const src = fs.readFileSync(BACKDROP_CS, 'utf8');
@@ -283,4 +291,152 @@ test('AgyBackdrop.cs scopes WinEvent hooks to host PIDs, attaches drag-only loca
   assert.match(src, /IsNativeHudTakingOver\s*\(/, 'SyncHudForWindow & UIA worker must yield whenever Native DOM HUD is active');
   assert.match(src, /public\s+bool\s+showOverviewCard\s*=\s*true;/, 'HudDisplayConfig must preserve showOverviewCard when saving hud_display.json');
   assert.match(fs.readFileSync(BACKDROP_MGR, 'utf8'), /AGY_DISABLE_BACKDROP_LAUNCH/, 'backdrop_manager.mjs must honor AGY_DISABLE_BACKDROP_LAUNCH for test isolation');
+});
+
+test('Fresh install defaults HUD off and stops backdrop companion immediately when HUD/wallpaper/Zero-UIA change', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-companion-stop-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const paths = resolvePaths({
+    appDataDir: path.join(tmpDir, 'appdata'),
+    geminiConfigDir: path.join(tmpDir, 'config'),
+    hostAsarPath: path.join(tmpDir, 'missing.asar'),
+    devToolsActivePortFile: path.join(tmpDir, 'missing_dt'),
+  });
+  const storage = createStorage(paths);
+
+  // 1. Fresh install defaults must NOT require agy_backdrop.exe
+  const defaults = await storage.getThemes();
+  assert.equal(defaults.backdropEnabled, false);
+  assert.equal(defaults.activeWallpaperId, null);
+  assert.equal(defaults.hudEnabled, false);
+  assert.equal(isBackdropCompanionNeeded(defaults), false);
+
+  // 2. Canonical predicate matrix
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: true, activeWallpaperId: 'wp-1', hostThemeMode: 'backdrop', hudEnabled: false }),
+    true,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: true, activeWallpaperId: null, hostThemeMode: 'backdrop', hudEnabled: false }),
+    false,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: true, activeWallpaperId: 'wp-1', hostThemeMode: 'inject', hudEnabled: false }),
+    false,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: false, hudEnabled: true, hudInjectionMode: 'uia', zeroUiaMode: false }),
+    true,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: false, hudEnabled: true, hudInjectionMode: 'uia', zeroUiaMode: true }),
+    false,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded(
+      { backdropEnabled: false, hudEnabled: true, hudInjectionMode: 'uia', zeroUiaMode: false },
+      { nativeDomAlive: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isBackdropCompanionNeeded({ backdropEnabled: false, hudEnabled: true, hudInjectionMode: 'asar', zeroUiaMode: false }),
+    false,
+  );
+
+  // 3. Route-level immediate companion sync: HUD off / mode switch / restore / zeroUiaMode / theme clear
+  let mockRunning = true;
+  const controlCalls = [];
+  const fakeStatusFn = async (_p, themes = {}) => ({
+    supported: true,
+    compiled: true,
+    canAutoLaunch: true,
+    running: mockRunning,
+    hudEnabled: themes?.hudEnabled === true,
+    backdropEnabled: Boolean(themes?.backdropEnabled),
+  });
+  const fakeControlFn = async (_p, themes = {}, action = 'sync', opts = {}) => {
+    const want = action === 'start' ? true : action === 'stop' ? false : isBackdropCompanionNeeded(themes, opts);
+    controlCalls.push({ action, want, hudEnabled: themes?.hudEnabled, hudInjectionMode: themes?.hudInjectionMode, zeroUiaMode: themes?.zeroUiaMode, backdropEnabled: themes?.backdropEnabled });
+    mockRunning = want;
+    return {
+      ok: true,
+      launched: want,
+      stopped: !want,
+      status: await fakeStatusFn(_p, themes),
+    };
+  };
+  const fakeCdp = {
+    sync: async () => ({ connected: false, hudInjected: false, styleApplied: false, port: 9229 }),
+    getStatus: () => ({ connected: false, hudInjected: false, styleApplied: false, port: 9229 }),
+    isHudInjected: () => false,
+    updateHudData: async () => false,
+  };
+  const routes = createMonitorHandlers({
+    paths,
+    storage,
+    cdpBridge: fakeCdp,
+    hudPublisher: { refreshFromDb: async () => {} },
+    backdropStatusFn: fakeStatusFn,
+    backdropControlFn: fakeControlFn,
+  });
+
+  // Unlock anti-ban so asar/cdp mode switches are allowed
+  await routes.get('POST /api/preferences/anti-ban')({ level: 'off' });
+
+  // Enable legacy UIA HUD -> running companion should stop immediately when user toggles HUD off
+  await storage.saveThemes({ hudEnabled: true, hudInjectionMode: 'uia', backdropEnabled: false, zeroUiaMode: false });
+  mockRunning = true;
+  controlCalls.length = 0;
+  const disableHudRes = await routes.get('POST /api/hud/native/action')({ action: 'config', hudEnabled: false });
+  assert.equal(disableHudRes.ok, true);
+  assert.equal(disableHudRes.themeState.hudEnabled, false);
+  assert.equal(disableHudRes.backdropStatus.running, false);
+  assert.equal(mockRunning, false);
+  assert.equal(controlCalls.length, 1);
+  assert.equal(controlCalls[0].action, 'sync');
+  assert.equal(controlCalls[0].want, false);
+
+  // Switching HUD mode from uia -> cdp while companion is running stops it immediately
+  await storage.saveThemes({ hudEnabled: true, hudInjectionMode: 'uia', backdropEnabled: false, zeroUiaMode: false });
+  mockRunning = true;
+  controlCalls.length = 0;
+  const switchModeRes = await routes.get('POST /api/hud/native/action')({
+    action: 'config',
+    hudEnabled: true,
+    hudInjectionMode: 'cdp',
+  });
+  assert.equal(switchModeRes.ok, true);
+  assert.equal(switchModeRes.backdropStatus.running, false);
+  assert.equal(mockRunning, false);
+  assert.equal(controlCalls.length, 1);
+  assert.equal(controlCalls[0].want, false);
+
+  // Enabling zeroUiaMode via memory settings stops UIA-only companion immediately
+  if (process.platform === 'win32') {
+    await storage.saveThemes({ hudEnabled: true, hudInjectionMode: 'uia', backdropEnabled: false, zeroUiaMode: false });
+    mockRunning = true;
+    controlCalls.length = 0;
+    const memRes = await routes.get('POST /api/memory/settings')({ zeroUiaMode: true });
+    assert.equal(memRes.ok, true);
+    assert.equal(mockRunning, false);
+    assert.equal(controlCalls.length, 1);
+    assert.equal(controlCalls[0].want, false);
+  }
+
+  // 4. Static contracts: AgyBackdrop.cs defaults HUD off, updates tray presentation, and watchdog stops unneeded companion
+  const csSrc = fs.readFileSync(BACKDROP_CS, 'utf8');
+  assert.match(csSrc, /public\s+bool\s+hudEnabled\s*=\s*false;/);
+  assert.match(csSrc, /public\s+string\s+hudInjectionMode\s*=\s*"uia";/);
+  assert.match(csSrc, /ReadBool\(doc,\s*"hudEnabled",\s*false\)/);
+  assert.match(csSrc, /private\s+void\s+UpdateTrayPresentation\s*\(/);
+  assert.match(csSrc, /_pauseMenuItem\.Visible\s*=\s*hasBackdrop;/);
+  assert.match(csSrc, /if\s*\(\s*!nextHud\s*&&\s*!IsBackdropConfigured\(\)\s*\)\s*\{\s*ShutdownGracefully\(\);/s);
+
+  const mainSrc = fs.readFileSync(MAIN_MJS, 'utf8');
+  const watchdogIdx = mainSrc.indexOf('const ensureCompanionHealthy = async () => {');
+  assert.ok(watchdogIdx > 0);
+  const watchdogBlock = mainSrc.slice(watchdogIdx, watchdogIdx + 900);
+  assert.match(watchdogBlock, /if\s*\(\s*!wantStart\s*\)\s*\{[\s\S]*?controlBackdropCompanion\(paths,\s*themes,\s*'stop'/);
 });

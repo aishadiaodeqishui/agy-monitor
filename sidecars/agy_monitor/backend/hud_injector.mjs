@@ -6626,7 +6626,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     const officialI18nActive = Boolean(officialPack.supported && officialPack.localeSet.has(desiredLocale));
     const officialI18nLocale = officialI18nActive ? desiredLocale : '';
     const wantLegacyHostI18n = !officialI18nActive && desiredLocale === 'zh-CN';
-    const hudEnabled = themes.hudEnabled !== false;
+    const hudEnabled = themes.hudEnabled === true;
     const mode = themes.hudInjectionMode || 'asar';
     const wantNative = hudEnabled && mode !== 'uia';
     const hostThemeMode =

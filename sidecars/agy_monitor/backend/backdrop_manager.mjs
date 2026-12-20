@@ -384,6 +384,24 @@ export async function ensureBackdropAssets(paths) {
 }
 
 /**
+ * Single source of truth for whether agy_backdrop.exe should be running.
+ * Required only for Mode 1 backdrop wallpaper or legacy UIA floating HUD.
+ */
+export function isBackdropCompanionNeeded(themes = {}, { nativeDomAlive = false } = {}) {
+  if (!themes || typeof themes !== 'object') return false;
+  const hostMode =
+    themes.hostThemeMode === 'cdp' || themes.hostThemeMode === 'backdrop' ? themes.hostThemeMode : 'inject';
+  const wantBackdrop = Boolean(themes.backdropEnabled && themes.activeWallpaperId && hostMode === 'backdrop');
+  const wantUiaHud = Boolean(
+    themes.hudEnabled === true &&
+      themes.hudInjectionMode === 'uia' &&
+      !themes.zeroUiaMode &&
+      !nativeDomAlive,
+  );
+  return wantBackdrop || wantUiaHud;
+}
+
+/**
  * Return live companion status combined with current desktop isolation state.
  */
 export async function getBackdropStatus(paths, themes = {}) {
@@ -432,7 +450,7 @@ export async function getBackdropStatus(paths, themes = {}) {
     trackedCount: running ? Number(raw?.trackedCount || 0) : 0,
     appliedAlpha: running ? Number(raw?.appliedAlpha || 255) : 255,
     backdropEnabled: Boolean(themes?.backdropEnabled),
-    hudEnabled: themes?.hudEnabled !== false,
+    hudEnabled: themes?.hudEnabled === true,
     zeroUiaMode: Boolean(themes?.zeroUiaMode),
     hostThemeMode:
       themes?.hostThemeMode === 'cdp' || themes?.hostThemeMode === 'backdrop' ? themes.hostThemeMode : 'inject',
@@ -459,7 +477,12 @@ export function buildBackdropSpawnArgs(rt, { isWsl = false, parentPid = process.
 /**
  * Prepare binaries/launchers and start or stop the backdrop companion when running on interactive desktop.
  */
-export async function controlBackdropCompanion(paths, themes = {}, action = 'sync') {
+export async function controlBackdropCompanion(
+  paths,
+  themes = {},
+  action = 'sync',
+  { nativeDomAlive = false } = {},
+) {
   const hostInfo = detectWindowsHostEnv();
   if (!hostInfo.hasWindowsHost) {
     return {
@@ -469,32 +492,32 @@ export async function controlBackdropCompanion(paths, themes = {}, action = 'syn
     };
   }
 
-  const prep = await ensureBackdropAssets(paths);
-  if (!prep.compiled) {
-    return {
-      ok: false,
-      error: prep.error || prep.reason || '编译桌面壁纸伴侣失败',
-      status: await getBackdropStatus(paths, themes),
-    };
-  }
-
-  const rt = await resolveBackdropRuntimePaths(paths, hostInfo);
-  const desk = await detectOwnDesktopInfo({ exePath: rt?.exePosix || '' });
-  const current = await getBackdropStatus(paths, themes);
-
-  const hostMode =
-    themes?.hostThemeMode === 'cdp' || themes?.hostThemeMode === 'backdrop' ? themes.hostThemeMode : 'inject';
+  const currentBefore = await getBackdropStatus(paths, themes);
   const wantRunning =
     action === 'start'
       ? true
       : action === 'stop'
         ? false
         : action === 'sync'
-          ? Boolean(
-              (themes?.backdropEnabled && themes?.activeWallpaperId && hostMode === 'backdrop') ||
-                (themes?.hudEnabled !== false && themes?.hudInjectionMode === 'uia' && !themes?.zeroUiaMode),
-            )
-          : current.running;
+          ? isBackdropCompanionNeeded(themes, { nativeDomAlive })
+          : currentBefore.running;
+
+  const needCompile = action === 'prepare' || wantRunning;
+  if (needCompile) {
+    const prep = await ensureBackdropAssets(paths);
+    if (!prep.compiled) {
+      return {
+        ok: false,
+        error: prep.error || prep.reason || '编译桌面壁纸伴侣失败',
+        status: await getBackdropStatus(paths, themes),
+      };
+    }
+  }
+
+  const rt = await resolveBackdropRuntimePaths(paths, hostInfo);
+  const exeExists = Boolean(rt?.exePosix && fs.existsSync(rt.exePosix));
+  const desk = await detectOwnDesktopInfo({ exePath: exeExists ? rt.exePosix : '' });
+  const current = needCompile ? await getBackdropStatus(paths, themes) : currentBefore;
 
   let launched = false;
   let stopped = false;
@@ -502,7 +525,7 @@ export async function controlBackdropCompanion(paths, themes = {}, action = 'syn
     process.env.AGY_DISABLE_BACKDROP_LAUNCH === '1' ||
     process.env.AGY_DISABLE_BACKDROP_LAUNCH === 'true';
 
-  if (desk.canAutoLaunch && !launchDisabled) {
+  if (desk.canAutoLaunch && !launchDisabled && exeExists) {
     if (wantRunning && !current.running) {
       const spawnArgs = buildBackdropSpawnArgs(rt, { isWsl: hostInfo.isWsl, parentPid: process.pid });
       const child = hostInfo.isWsl && hostInfo.wscriptPath
@@ -530,7 +553,7 @@ export async function controlBackdropCompanion(paths, themes = {}, action = 'syn
       stopped = true;
       await new Promise((r) => setTimeout(r, 250));
       await execFileAsync(rt.exePosix, ['--restore-opacity'], { timeout: 4000 }).catch(() => {});
-    } else if (!wantRunning && !current.running) {
+    } else if (!wantRunning && !current.running && action === 'stop') {
       // Even when companion already died, ensure any residual translucent Antigravity window is restored opaque
       await execFileAsync(rt.exePosix, ['--restore-opacity'], { timeout: 4000 }).catch(() => {});
     }

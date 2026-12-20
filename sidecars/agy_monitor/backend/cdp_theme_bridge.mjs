@@ -1356,7 +1356,7 @@ export function createCdpThemeBridge(
       notifyHudStateIfChanged();
       return false;
     }
-    const hudEnabled = latestThemes?.hudEnabled !== false;
+    const hudEnabled = latestThemes?.hudEnabled === true;
     if (!hudEnabled) {
       const rem = buildRemoveHudExpr();
       await Promise.allSettled(
@@ -1642,7 +1642,7 @@ export function createCdpThemeBridge(
           const stamp = `${st.ino}:${st.mtimeNs}:${st.size}`;
           if (stamp !== cachedGuardThemesStamp) {
             const t = JSON.parse(fs.readFileSync(paths.themesFile, 'utf8'));
-            const nextUia = Boolean(t && (t.hudInjectionMode === 'uia' || t.hudEnabled === false));
+            const nextUia = Boolean(t && (t.hudInjectionMode === 'uia' || t.hudEnabled !== true));
             cachedGuardThemesStamp = stamp;
             cachedGuardUiaMode = nextUia;
             uiaMode = nextUia;
@@ -1656,7 +1656,7 @@ export function createCdpThemeBridge(
   };
 
   const wantDomHudFor = (themes = latestThemes, preReadGuard = null) => {
-    if (!themes || themes.hudEnabled === false || themes.hudInjectionMode === 'uia') return false;
+    if (!themes || themes.hudEnabled !== true || themes.hudInjectionMode === 'uia') return false;
     const guard = preReadGuard || readDiskHostInjectGuard();
     if (guard.blocked || guard.uiaMode) return false;
     return true;

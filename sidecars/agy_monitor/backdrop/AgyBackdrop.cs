@@ -28,7 +28,8 @@ namespace AgyBackdropCompanion
     internal sealed class ThemeConfig
     {
         public bool backdropEnabled = false;
-        public bool hudEnabled = true;
+        public bool hudEnabled = false;
+        public string hudInjectionMode = "uia";
         public string hostThemeMode = "inject";
         public int hostBlendPct = 25;
         public string activeWallpaperId = "";
@@ -5474,7 +5475,7 @@ namespace AgyBackdropCompanion
         private string _lastViewWorkspace = "";
         private string _lastViewTitle = "";
         private bool _pausedByTray = false;
-        private bool _hudEnabledByTray = true;
+        private bool _hudEnabledByTray = false;
         private volatile bool _disposed = false;
         private int _backdropHideCount = 0;
         private string _backdropLastHideReason = "";
@@ -5693,7 +5694,7 @@ namespace AgyBackdropCompanion
                 _dispatcher.BeginInvoke(new Action(delegate
                 {
                     _pausedByTray = !_pausedByTray;
-                    _pauseMenuItem.Text = _pausedByTray ? "恢复贴背壁纸" : "暂停贴背壁纸";
+                    UpdateTrayPresentation();
                     SyncAllWindows(true);
                     WriteStatusFile(true);
                 }));
@@ -5711,6 +5712,12 @@ namespace AgyBackdropCompanion
                     _hudEnabledByTray = nextHud;
                     _hudMenuItem.Checked = nextHud;
                     PersistHudEnabledToThemesFile(nextHud);
+                    UpdateTrayPresentation();
+                    if (!nextHud && !IsBackdropConfigured())
+                    {
+                        ShutdownGracefully();
+                        return;
+                    }
                     SyncAllWindows(false);
                     WriteStatusFile(true);
                 }));
@@ -5751,10 +5758,71 @@ namespace AgyBackdropCompanion
             _trayIcon = new NotifyIcon
             {
                 Icon = _trayIconGlyph,
-                Text = "AGY 桌面伴侣（壁纸 + 输入框 HUD）",
+                Text = "AGY 桌面伴侣",
                 ContextMenuStrip = _trayMenu,
                 Visible = true
             };
+            UpdateTrayPresentation();
+        }
+
+        private void UpdateTrayPresentation()
+        {
+            try
+            {
+                bool hasBackdrop = IsBackdropConfigured();
+                bool hasHud = IsUiaHudConfigured();
+                if (_pauseMenuItem != null)
+                {
+                    _pauseMenuItem.Visible = hasBackdrop;
+                    _pauseMenuItem.Text = _pausedByTray ? "恢复贴背壁纸" : "暂停贴背壁纸";
+                }
+                if (_hudMenuItem != null)
+                {
+                    _hudMenuItem.Checked = _config != null && _config.hudEnabled && _hudEnabledByTray;
+                }
+                if (_statusMenuItem != null)
+                {
+                    if (hasBackdrop && hasHud)
+                    {
+                        _statusMenuItem.Text = _pausedByTray ? "AGY 桌面伴侣 · 壁纸已暂停" : "AGY 桌面伴侣 · 贴背壁纸 + 旧版浮窗";
+                    }
+                    else if (hasBackdrop)
+                    {
+                        _statusMenuItem.Text = _pausedByTray ? "AGY 桌面伴侣 · 壁纸已暂停" : "AGY 桌面伴侣 · 贴背壁纸运行中";
+                    }
+                    else if (hasHud)
+                    {
+                        _statusMenuItem.Text = "AGY 桌面伴侣 · 仅输入框旧版浮窗（未开壁纸）";
+                    }
+                    else
+                    {
+                        _statusMenuItem.Text = "AGY 桌面伴侣 · 待机";
+                    }
+                }
+                if (_trayIcon != null)
+                {
+                    string tip;
+                    if (hasBackdrop && hasHud)
+                    {
+                        tip = "AGY 桌面伴侣（贴背壁纸 + 输入框浮窗）";
+                    }
+                    else if (hasBackdrop)
+                    {
+                        tip = "AGY 桌面伴侣（贴背壁纸）";
+                    }
+                    else if (hasHud)
+                    {
+                        tip = "AGY 桌面伴侣（输入框旧版浮窗 · 未开壁纸）";
+                    }
+                    else
+                    {
+                        tip = "AGY 桌面伴侣（待机）";
+                    }
+                    if (tip.Length > 63) tip = tip.Substring(0, 63);
+                    _trayIcon.Text = tip;
+                }
+            }
+            catch { }
         }
 
         private void StartStopEventListener()
@@ -6144,7 +6212,7 @@ namespace AgyBackdropCompanion
                         {
                             cdpTakesHud = IsNativeHudTakingOver();
                             useZeroUia = _config != null && _config.zeroUiaMode;
-                            hudWantActive = _config != null && _config.hudEnabled && _hudEnabledByTray && !_pausedByTray && !cdpTakesHud;
+                            hudWantActive = IsUiaHudConfigured() && !_pausedByTray && !cdpTakesHud;
                             long vpNowMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
                             bool vpFresh = _consoleViewportVisible && _consoleViewportPhysW > 0 && _consoleViewportUpdatedMs > 0 && (vpNowMs - _consoleViewportUpdatedMs) <= 10000;
                             snapConsoleVis = vpFresh;
@@ -6834,7 +6902,7 @@ namespace AgyBackdropCompanion
                 }
 
                 bool probeView = eventType == Native.EVENT_SYSTEM_FOREGROUND || eventType == Native.EVENT_SYSTEM_MOVESIZEEND;
-                bool hudWantActive = _config != null && _config.hudEnabled && _hudEnabledByTray && !_pausedByTray;
+                bool hudWantActive = IsUiaHudConfigured() && !_pausedByTray;
                 if (hudWantActive)
                 {
                     TriggerFastUiaBurst(550, probeView);
@@ -7878,7 +7946,8 @@ namespace AgyBackdropCompanion
                 var next = new ThemeConfig
                 {
                     backdropEnabled = ReadBool(doc, "backdropEnabled", false),
-                    hudEnabled = ReadBool(doc, "hudEnabled", true),
+                    hudEnabled = ReadBool(doc, "hudEnabled", false),
+                    hudInjectionMode = ReadString(doc, "hudInjectionMode", "uia"),
                     hostThemeMode = ReadString(doc, "hostThemeMode", "inject"),
                     hostBlendPct = ClampInt(ReadInt(doc, "hostBlendPct", 18), 5, 42),
                     activeWallpaperId = ReadString(doc, "activeWallpaperId", ""),
@@ -7906,6 +7975,7 @@ namespace AgyBackdropCompanion
                 {
                     _hudMenuItem.Checked = next.hudEnabled;
                 }
+                UpdateTrayPresentation();
                 _configVersion++;
                 foreach (TrackedHostWindow tItem in _tracked.Values)
                 {
@@ -8015,11 +8085,26 @@ namespace AgyBackdropCompanion
             return "";
         }
 
-        private bool IsBackdropEffectWanted()
+        private bool IsBackdropConfigured()
         {
+            if (_config == null) return false;
             bool isCssMode = string.Equals(_config.hostThemeMode, "cdp", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(_config.hostThemeMode, "inject", StringComparison.OrdinalIgnoreCase);
-            return _config.backdropEnabled && !_pausedByTray && !isCssMode && !string.IsNullOrEmpty(_config.wallpaperPath);
+            return _config.backdropEnabled && !isCssMode && !string.IsNullOrEmpty(_config.wallpaperPath);
+        }
+
+        private bool IsUiaHudConfigured()
+        {
+            return _config != null
+                && _config.hudEnabled
+                && _hudEnabledByTray
+                && !_config.zeroUiaMode
+                && string.Equals(_config.hudInjectionMode, "uia", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool IsBackdropEffectWanted()
+        {
+            return IsBackdropConfigured() && !_pausedByTray;
         }
 
         private void ReleaseSharedWallpaperBitmaps()
@@ -8221,7 +8306,7 @@ namespace AgyBackdropCompanion
             if (item == null || !Native.IsWindow(item.Hwnd)) return;
 
             bool lightboxOpen = _lightbox != null && _lightbox.IsVisible;
-            bool wantHud = _config.hudEnabled && _hudEnabledByTray && !_pausedByTray && !IsNativeHudTakingOver() && !lightboxOpen;
+            bool wantHud = IsUiaHudConfigured() && !_pausedByTray && !IsNativeHudTakingOver() && !lightboxOpen;
             bool hostVisible = Native.IsWindowVisible(item.Hwnd) && !Native.IsIconic(item.Hwnd) && !Native.IsWindowCloaked(item.Hwnd);
             bool validBounds = (winRect.Right - winRect.Left) >= 300 && (winRect.Bottom - winRect.Top) >= 240;
             double hostDpiScale = Native.GetWindowDpiScale(item.Hwnd);
@@ -8931,7 +9016,7 @@ namespace AgyBackdropCompanion
                     { "backdropZBlockerClass", _backdropZBlockerClass },
                     { "hostBlendPct", _config.hostBlendPct },
                     { "activeWallpaperId", _config.activeWallpaperId ?? "" },
-                    { "hudEnabled", _config.hudEnabled && _hudEnabledByTray },
+                    { "hudEnabled", IsUiaHudConfigured() },
                     { "zeroUiaMode", _config.zeroUiaMode },
                     { "hudVisible", running && anyHudVisible },
                     { "hudAnchorFound", running && anyHudAnchor },

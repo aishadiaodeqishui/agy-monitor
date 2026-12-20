@@ -89,6 +89,7 @@ import {
   controlBackdropCompanion,
   ensureBackdropAssets,
   getBackdropStatus,
+  isBackdropCompanionNeeded,
   restoreHostOpacityFallback,
 } from './backend/backdrop_manager.mjs';
 import * as cdpBridgeMod from './backend/cdp_theme_bridge.mjs';
@@ -1288,6 +1289,8 @@ export function createMonitorHandlers({
   shrinkWorkerMemory = null,
   hudInjectorModule = hudInjectorMod,
   cdpBridgeModule = cdpBridgeMod,
+  backdropControlFn = controlBackdropCompanion,
+  backdropStatusFn = getBackdropStatus,
   onUninstallPrepare = null,
   onUninstallExit = null,
   uninstallerFn = repairAndUninstallPlugin,
@@ -1377,6 +1380,8 @@ export function createMonitorHandlers({
         cdpBridgeModule,
       }),
       driver: memoryDriver,
+      backdropControlFn,
+      backdropStatusFn,
     });
   const masterySummarizer = createMasterySummarizer(resolvedPaths, store);
   const consoleViewports = new Map();
@@ -2014,7 +2019,7 @@ export function createMonitorHandlers({
         hudInjectionMode: curThemes.hudInjectionMode,
         hudAutoReinject: Boolean(curThemes.hudAutoReinject),
         backdropEnabled: Boolean(curThemes.backdropEnabled),
-        hudEnabled: curThemes.hudEnabled !== false,
+        hudEnabled: curThemes.hudEnabled === true,
         quotaQueryEnabled: curPrefs.quotaQueryEnabled !== false,
         language: curPrefs.language,
         accountsAutoSwitchEnabled: curAutoSwitchEnabled,
@@ -2118,9 +2123,9 @@ export function createMonitorHandlers({
         error: err?.message || '还原 app.asar 失败',
       }));
       await hud.refreshFromDb?.({ forceWrite: true }).catch(() => {});
-      const bdStatus = await getBackdropStatus(resolvedPaths, themes).catch(() => null);
-      if (bdStatus?.canAutoLaunch && bdStatus?.compiled) {
-        await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
+      const bdStatus = await backdropStatusFn(resolvedPaths, themes).catch(() => null);
+      if (bdStatus?.canAutoLaunch && bdStatus?.compiled && (bdStatus.running || isBackdropCompanionNeeded(themes))) {
+        await backdropControlFn(resolvedPaths, themes, 'sync').catch(() => null);
       }
     } else {
       const wantsNativeAsar = Boolean(
@@ -2155,9 +2160,9 @@ export function createMonitorHandlers({
         await hud.refreshFromDb?.({ forceWrite: true }).catch(() => {});
       }
       if (savedTargetProfile) {
-        const bdStatus = await getBackdropStatus(resolvedPaths, themes).catch(() => null);
-        if (bdStatus?.canAutoLaunch && bdStatus?.compiled) {
-          await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
+        const bdStatus = await backdropStatusFn(resolvedPaths, themes).catch(() => null);
+        if (bdStatus?.canAutoLaunch && bdStatus?.compiled && (bdStatus.running || isBackdropCompanionNeeded(themes))) {
+          await backdropControlFn(resolvedPaths, themes, 'sync').catch(() => null);
         }
       }
     }
@@ -3811,7 +3816,7 @@ export function createMonitorHandlers({
   register('GET', '/api/theme/backdrop/status', async () => {
     const [themes, prefs] = await Promise.all([store.getThemes(), store.getPrefs()]);
     const [rawStatus, nativeHud] = await Promise.all([
-      getBackdropStatus(resolvedPaths, themes),
+      backdropStatusFn(resolvedPaths, themes),
       inspectNativeHudState(resolvedPaths),
     ]);
     const liteMode = Boolean(prefs.liteMode);
@@ -3822,7 +3827,7 @@ export function createMonitorHandlers({
         ((themes.hostThemeMode === 'inject' || !themes.hostThemeMode) &&
           Boolean(themes.backdropEnabled && themes.activeWallpaperId) &&
           !nativeHud.heartbeat?.wallpaperAlive) ||
-        (themes.hudEnabled !== false && themes.hudInjectionMode !== 'uia'));
+        (themes.hudEnabled === true && themes.hudInjectionMode !== 'uia'));
     const cdpStatus = wantCdp
       ? await cdp.sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
       : cdp.getStatus(themesWithLite);
@@ -3851,7 +3856,7 @@ export function createMonitorHandlers({
       nativeHud,
       cdp: cdp.getStatus(themes),
       config: {
-        hudEnabled: themes.hudEnabled !== false,
+        hudEnabled: themes.hudEnabled === true,
         hudInjectionMode: themes.hudInjectionMode || 'asar',
         hudAutoReinject: themes.hudAutoReinject !== false,
       },
@@ -3903,8 +3908,22 @@ export function createMonitorHandlers({
     const themesWithLite = { ...themes, liteMode };
     await stageLiveWallpaperCss(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
 
+    const syncCompanionForHud = async (nativeHudStatus = null) => {
+      const bdStatus = await backdropStatusFn(resolvedPaths, themes).catch(() => null);
+      if (!bdStatus) return null;
+      const nativeDomAlive = Boolean(
+        nativeHudStatus?.heartbeat?.alive || readNativeHudHeartbeat(resolvedPaths).alive || cdp.isHudInjected(),
+      );
+      const wantRunning = isBackdropCompanionNeeded(themes, { nativeDomAlive });
+      if (bdStatus.canAutoLaunch && bdStatus.compiled && wantRunning !== bdStatus.running) {
+        const ctrl = await backdropControlFn(resolvedPaths, themes, 'sync', { nativeDomAlive }).catch(() => null);
+        return ctrl?.status || bdStatus;
+      }
+      return bdStatus;
+    };
+
     let actionResult = { ok: true };
-    if (action === 'install' || (action === 'config' && themes.hudEnabled !== false && themes.hudInjectionMode === 'asar')) {
+    if (action === 'install' || (action === 'config' && themes.hudEnabled === true && themes.hudInjectionMode === 'asar')) {
       actionResult = await installNativeHud(resolvedPaths, {
         force: action === 'install',
         liteMode,
@@ -3915,6 +3934,7 @@ export function createMonitorHandlers({
         .catch(() => cdp.getStatus(themesWithLite));
       void hud.refreshFromDb();
       const nativeHud = actionResult.status || (await inspectNativeHudState(resolvedPaths));
+      const backdropStatus = await syncCompanionForHud(nativeHud);
       return {
         ok: Boolean(actionResult.ok || cdpStatus?.hudInjected),
         diskWritten: Boolean(actionResult.diskWritten),
@@ -3925,6 +3945,7 @@ export function createMonitorHandlers({
         error: actionResult.error || '',
         nativeHud,
         cdp: cdpStatus,
+        ...(backdropStatus ? { backdropStatus } : {}),
         themeState: themes,
       };
     }
@@ -3936,6 +3957,7 @@ export function createMonitorHandlers({
         .catch(() => cdp.getStatus(themesWithLite));
       void hud.refreshFromDb();
       const nativeHud = actionResult.status || (await inspectNativeHudState(resolvedPaths));
+      const backdropStatus = await syncCompanionForHud(nativeHud);
       return {
         ok: Boolean(actionResult.ok),
         diskWritten: Boolean(actionResult.diskWritten),
@@ -3944,24 +3966,27 @@ export function createMonitorHandlers({
         error: actionResult.error || '',
         nativeHud,
         cdp: cdpStatus,
+        ...(backdropStatus ? { backdropStatus } : {}),
         themeState: themes,
       };
     }
 
     if (action === 'hot_inject' || action === 'config') {
-      if (themes.hudEnabled !== false && themes.hudInjectionMode !== 'uia') {
+      if (themes.hudEnabled === true && themes.hudInjectionMode !== 'uia') {
         await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
       }
       const cdpStatus = await cdp
         .sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
         .catch(() => cdp.getStatus(themesWithLite));
       const nativeHud = await inspectNativeHudState(resolvedPaths);
+      const backdropStatus = await syncCompanionForHud(nativeHud);
       void hud.refreshFromDb();
       return {
         ok: true,
         hotInjected: Boolean(cdpStatus?.hudInjected),
         nativeHud,
         cdp: cdpStatus,
+        ...(backdropStatus ? { backdropStatus } : {}),
         themeState: themes,
       };
     }
@@ -4040,18 +4065,17 @@ export function createMonitorHandlers({
 
     const isCssHostMode = themes.hostThemeMode === 'cdp' || isInjectMode;
     const handleCompanion = async () => {
+      const nativeDomAlive = Boolean(readNativeHudHeartbeat(resolvedPaths).alive || cdp.isHudInjected());
       if (action === 'cdp_sync' || action === 'inject_sync' || (isCssHostMode && (action === 'start' || action === 'stop'))) {
-        const curStatus = await getBackdropStatus(resolvedPaths, themes);
+        const curStatus = await backdropStatusFn(resolvedPaths, themes);
         if (curStatus.canAutoLaunch && curStatus.compiled && curStatus.running) {
-          return await controlBackdropCompanion(resolvedPaths, themes, 'sync');
+          return await backdropControlFn(resolvedPaths, themes, 'sync', { nativeDomAlive });
         }
         return { ok: true, status: curStatus };
       }
       const effectiveCompanionAction =
-        action === 'stop' && themes.hudEnabled !== false && themes.hudInjectionMode === 'uia' && !themes.zeroUiaMode
-          ? 'sync'
-          : action;
-      return await controlBackdropCompanion(resolvedPaths, themes, effectiveCompanionAction);
+        action === 'stop' && isBackdropCompanionNeeded(themes, { nativeDomAlive }) ? 'sync' : action;
+      return await backdropControlFn(resolvedPaths, themes, effectiveCompanionAction, { nativeDomAlive });
     };
 
     const [result, cdpStatus, nativeHud] = await Promise.all([
@@ -4103,19 +4127,17 @@ export function createMonitorHandlers({
 
       const [prefs, initialBdStatus] = await Promise.all([
         store.getPrefs(),
-        getBackdropStatus(resolvedPaths, themes),
+        backdropStatusFn(resolvedPaths, themes),
       ]);
       const liteMode = Boolean(prefs.liteMode);
       const themesWithLite = { ...themes, liteMode };
       await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
 
       let backdropStatus = initialBdStatus;
-      const wantRunning = Boolean(
-        (themes.backdropEnabled && themes.activeWallpaperId && themes.hostThemeMode === 'backdrop') ||
-          (themes.hudEnabled !== false && themes.hudInjectionMode === 'uia' && !themes.zeroUiaMode),
-      );
+      const nativeDomAlive = Boolean(readNativeHudHeartbeat(resolvedPaths).alive || cdp.isHudInjected());
+      const wantRunning = isBackdropCompanionNeeded(themes, { nativeDomAlive });
       if (backdropStatus.canAutoLaunch && backdropStatus.compiled && wantRunning !== backdropStatus.running) {
-        const ctrl = await controlBackdropCompanion(resolvedPaths, themes, 'sync').catch(() => null);
+        const ctrl = await backdropControlFn(resolvedPaths, themes, 'sync', { nativeDomAlive }).catch(() => null);
         if (ctrl?.status) {
           backdropStatus = ctrl.status;
         }
@@ -5443,7 +5465,7 @@ export async function startSidecarServer({
       }
       const liteMode = Boolean(prefs.liteMode);
       const themesWithLite = { ...themes, liteMode };
-      const hudEnabled = themes.hudEnabled !== false;
+      const hudEnabled = themes.hudEnabled === true;
       const mode = themes.hudInjectionMode || 'asar';
       const autoReinject = themes.hudAutoReinject !== false;
       const wantNativeHud = hudEnabled && mode !== 'uia';
@@ -5498,17 +5520,15 @@ export async function startSidecarServer({
     try {
       const themes = await storage.getThemes();
       const nativeDomAlive = readNativeHudHeartbeat(paths).alive || cdpBridge.isHudInjected();
-      const wantBackdrop = Boolean(
-        themes.backdropEnabled && themes.activeWallpaperId && themes.hostThemeMode === 'backdrop',
-      );
-      const wantUiaHud =
-        themes.hudEnabled !== false && themes.hudInjectionMode === 'uia' && !nativeDomAlive && !themes.zeroUiaMode;
-      const wantStart = wantBackdrop || wantUiaHud;
+      const wantStart = isBackdropCompanionNeeded(themes, { nativeDomAlive });
+      const status = await getBackdropStatus(paths, themes);
       if (!wantStart) {
         companionRestartFailures = 0;
+        if (status.running && status.canAutoLaunch) {
+          await controlBackdropCompanion(paths, themes, 'stop', { nativeDomAlive });
+        }
         return;
       }
-      const status = await getBackdropStatus(paths, themes);
       if (status.running) {
         companionRestartFailures = 0;
         return;

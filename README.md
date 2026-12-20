@@ -263,7 +263,12 @@ npm run pack
 ---
 
 <details>
-<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.4）</strong></summary>
+<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.5）</strong></summary>
+
+### `v1.6.5`（2026-12-20）— 默认关闭输入框状态栏（零托盘常驻）& 彻底修复桌面伴侣关闭/切换模式残留
+- **全新安装默认关闭「输入框状态栏」（零外部托盘进程）**：Windows / macOS / Linux 全新安装默认关闭 `hudEnabled` 与壁纸，不再一装插件就拉起 `agy_backdrop.exe` 常驻系统托盘；已开启并持久化 `hudEnabled: true` 的老用户不受影响。
+- **补齐全部伴侣即时退出与巡检自清路径**：统一抽取 `isBackdropCompanionNeeded` 判定条件；修复在「美化 → 输入框状态栏」关闭状态栏、切换至原生持久/临时热加载、点「还原默认」或在内存设置中启用「禁用无障碍监听」时未即时停掉 `agy_backdrop.exe` 的漏停 Bug；30 秒后台巡检在不再需要伴侣时自动停止残留进程；「重启伴侣」不再在原生模式下误拉起。
+- **清除壁纸同步关开关 & 托盘文案去歧义**：点击图片壁纸「清除」同步关闭 `backdropEnabled`；`AgyBackdrop.cs` 动态显示托盘状态与提示语，未开贴背壁纸时隐藏“暂停贴背壁纸”并明确标注「仅输入框旧版浮窗（未开壁纸）」，在托盘取消勾选 HUD 且无贴背壁纸时即刻优雅退出。
 
 ### `v1.6.4`（2026-12-20）— 彻底根治轮询导致的 SSD 临时排序文件高频写入（Issue #21）& GitHub 更新检查免 API 限流兜底（PR #20）
 - **根治 SQLite 轮询引发的 SSD 临时排序文件高频写入与空转全表扫描（修复 Issue #21 · 感谢 @CICIlio99 反馈）**：将全后端所有 SQLite 连接（`telemetry.mjs`、`sessions.mjs`、`scan_worker.mjs`、`alert_notifier.mjs`、`accounts.mjs`、`gemini_net_optimizer.mjs`、`quota_auto_resume.mjs`、`session_handoff.mjs`）统一切换至 `PRAGMA temp_store = MEMORY`，彻底消除 `step_ledger` `GROUP BY` 每次轮询向 C 盘临时目录落盘数 MB~十余 MB `etilqs_*` 排序文件的问题；同时新增 `.db / -wal / -shm` 零写入文件指纹与 `scanEtag` 双层有界内存缓存，空转轮询实现 0 SQLite 重开、0 磁盘写入与近零读取，并将 `/api/snapshot` 中 `listKnownModels` 延后至 `etag` 短路之后。

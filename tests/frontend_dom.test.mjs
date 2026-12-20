@@ -1214,8 +1214,16 @@ test('Issue #7 CSS & shared-wallpaper GPU texture elimination: display:none, bac
   const { createThemeStudio } = await import(
     `${pathToFileURL(path.join(FRONTEND_DIR, 'components', 'theme_studio.js')).href}?shared=${Date.now()}`
   );
+  const savedThemePayloads = [];
   const studio = createThemeStudio({
-    apiFetch: async () => ({ ok: true, status: 200, async json() { return { ok: true }; } }),
+    apiFetch: async (url, init = {}) => {
+      if (url === '/api/theme/save' && init?.body) {
+        try {
+          savedThemePayloads.push(JSON.parse(init.body));
+        } catch {}
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    },
   });
   t.after(() => {
     studio.destroy();
@@ -1262,6 +1270,16 @@ test('Issue #7 CSS & shared-wallpaper GPU texture elimination: display:none, bac
   assert.equal(document.body.classList.contains('host-backdrop-shared'), false);
   assert.equal(document.body.classList.contains('has-wallpaper'), true);
   assert.match(wpLayer.style.backgroundImage, /kind=builtin_wp&id=wp-2/);
+
+  // Clicking Clear wallpaper must turn off BOTH activeWallpaperId and backdropEnabled
+  document.getElementById('wallpaperClearBtn').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(document.body.classList.contains('has-wallpaper'), false);
+  assert.equal(document.getElementById('backdropToggleBtn').getAttribute('aria-pressed'), 'false');
+  const lastSaved = savedThemePayloads[savedThemePayloads.length - 1];
+  assert.ok(lastSaved?.themeState, 'expected /api/theme/save payload on wallpaper clear');
+  assert.equal(lastSaved.themeState.activeWallpaperId, null);
+  assert.equal(lastSaved.themeState.backdropEnabled, false);
 });
 
 test('Custom wallpaper upload helper: caps longest edge at 2560px, transcodes to WebP, and preserves safe fallbacks', async () => {

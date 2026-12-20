@@ -267,7 +267,7 @@ function defaultThemesState() {
     followHostTheme: true,
     syncGlobal: true,
     backdropEnabled: false,
-    hudEnabled: !caps.isHeadless,
+    hudEnabled: false,
     hudInjectionMode: caps.hasWindowsHost ? 'uia' : caps.isHeadless ? 'sidecar' : 'cdp',
     hudAutoReinject: false,
     zeroUiaMode: !caps.hasWindowsHost,
@@ -913,7 +913,7 @@ export function createStorage(paths) {
       followHostTheme: Boolean(state.followHostTheme ?? state.syncGlobal),
       syncGlobal: Boolean(state.followHostTheme ?? state.syncGlobal),
       backdropEnabled: Boolean(state.backdropEnabled),
-      hudEnabled: state.hudEnabled !== false,
+      hudEnabled: Boolean(state.hudEnabled),
       hudInjectionMode:
         state.hudInjectionMode === 'cdp' || state.hudInjectionMode === 'uia' ? state.hudInjectionMode : 'asar',
       hudAutoReinject: state.hudAutoReinject !== false,

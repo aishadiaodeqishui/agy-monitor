@@ -22,6 +22,7 @@ import {
   controlBackdropCompanion,
   ensureBackdropAssets,
   getBackdropStatus,
+  isBackdropCompanionNeeded,
   resolveBackdropRuntimePaths,
 } from './backdrop_manager.mjs';
 import { readNativeHudHeartbeat } from './hud_injector.mjs';
@@ -604,6 +605,8 @@ export function createMemoryManager({
   onShrinkInternal = null,
   onRestartCompanions = null,
   driver = null,
+  backdropControlFn = controlBackdropCompanion,
+  backdropStatusFn = getBackdropStatus,
 } = {}) {
   let cachedStatus = null;
   let cachedAtMs = 0;
@@ -958,16 +961,19 @@ export function createMemoryManager({
       const hostInfo = detectWindowsHostEnv();
       if (hostInfo.hasWindowsHost) {
         const themes = (await storage?.getThemes?.().catch(() => ({}))) || {};
-        // Ensure latest Zero-UIA binary is compiled before restarting
-        await ensureBackdropAssets(paths).catch(() => {});
-        await controlBackdropCompanion(paths, themes, 'stop').catch(() => {});
-        const wantBackdrop = Boolean(
-          (themes.backdropEnabled && themes.activeWallpaperId) || themes.hudEnabled !== false,
-        );
+        const wantBackdrop = isBackdropCompanionNeeded(themes);
+        const curBdStatus = await backdropStatusFn(paths, themes).catch(() => null);
         if (wantBackdrop) {
-          const st = await getBackdropStatus(paths, themes).catch(() => null);
+          // Ensure latest Zero-UIA binary is compiled before restarting
+          await ensureBackdropAssets(paths).catch(() => {});
+        }
+        if (curBdStatus?.running || wantBackdrop) {
+          await backdropControlFn(paths, themes, 'stop').catch(() => {});
+        }
+        if (wantBackdrop) {
+          const st = await backdropStatusFn(paths, themes).catch(() => null);
           if (st?.canAutoLaunch) {
-            await controlBackdropCompanion(paths, themes, 'start').catch(() => {});
+            await backdropControlFn(paths, themes, 'start').catch(() => {});
           }
         }
         // Best-effort restart Desktop Pet companion if installed and enabled
@@ -998,7 +1004,15 @@ export function createMemoryManager({
       return { ok: false, error: '无效的内存设置参数' };
     }
     if (typeof patch.zeroUiaMode === 'boolean' && storage?.saveThemes) {
-      await storage.saveThemes({ zeroUiaMode: patch.zeroUiaMode });
+      const updatedThemes = await storage.saveThemes({ zeroUiaMode: patch.zeroUiaMode });
+      const hostInfo = detectWindowsHostEnv();
+      if (hostInfo.hasWindowsHost && paths) {
+        const bdStatus = await backdropStatusFn(paths, updatedThemes).catch(() => null);
+        const wantRunning = isBackdropCompanionNeeded(updatedThemes);
+        if (bdStatus?.canAutoLaunch && bdStatus?.compiled && wantRunning !== bdStatus.running) {
+          await backdropControlFn(paths, updatedThemes, 'sync').catch(() => {});
+        }
+      }
     }
     const guardPatch = {};
     if (typeof patch.autoTrimEnabled === 'boolean') {

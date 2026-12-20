@@ -13,6 +13,16 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.5",
+    date: "2026-12-20",
+    title: "默认关闭输入框状态栏（零托盘常驻）& 彻底修复桌面伴侣关闭/切换模式残留",
+    items: [
+      "【全新安装默认关闭输入框状态栏（零外部托盘进程）】默认保持 `hudEnabled: false` 与壁纸关闭，全新安装不再后台拉起 `agy_backdrop.exe` 常驻系统托盘，按需开启；已保存 `hudEnabled: true` 的老用户配置保持不变。",
+      "【彻底修复桌面伴侣关闭/切模式后残留托盘】统一 `isBackdropCompanionNeeded` 启用判定，补齐 `POST /api/hud/native/action`（关闭状态栏 / 切换原生持久或 CDP / 还原默认）、`POST /api/memory/settings`（启用禁用无障碍监听）及 30 秒后台巡检的即时自动退出逻辑，并收紧「重启伴侣」触发条件，避免多余常驻。",
+      "【清除壁纸联动 & 托盘文案去歧义】点击图片壁纸「清除」同步关闭 `backdropEnabled`；桌面伴侣托盘按当前实际功能动态展示提示语（未开贴背壁纸时隐藏“暂停贴背壁纸”并标注「仅输入框旧版浮窗」），在托盘关闭 HUD 且无贴背壁纸时即刻退出。",
+    ],
+  },
+  {
     version: "1.6.4",
     date: "2026-12-20",
     title: "彻底根治轮询导致的 SSD 临时排序文件高频写入（Issue #21）& GitHub 更新检查免 API 限流兜底（PR #20）",

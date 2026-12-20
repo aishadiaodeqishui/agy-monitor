@@ -277,7 +277,7 @@ test('hud_injector: embedded scripts are valid JS, support Scheme 3 persistent w
     });
     const storage = createStorage(paths);
     const themes = await storage.getThemes();
-    assert.equal(themes.hudEnabled, true);
+    assert.equal(themes.hudEnabled, false);
     assert.equal(themes.hudInjectionMode, 'uia');
     assert.equal(themes.hudAutoReinject, false);
     assert.equal(themes.hostThemeMode, 'backdrop');

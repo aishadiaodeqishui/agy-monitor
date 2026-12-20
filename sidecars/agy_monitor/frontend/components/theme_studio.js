@@ -762,7 +762,7 @@ export function createThemeStudio({
     colors: { ...BUILTIN_PALETTES[0].colors },
     syncGlobal: true,
     backdropEnabled: false,
-    hudEnabled: true,
+    hudEnabled: false,
     hudInjectionMode: "uia",
     hudAutoReinject: false,
     hostThemeMode: "backdrop",
@@ -938,7 +938,7 @@ export function createThemeStudio({
       bd.nativeHud?.alive ||
       bd.cdp?.connected ||
       bd.cdp?.hudInjected ||
-      (state.hudEnabled !== false && state.hudInjectionMode !== "uia") ||
+      (state.hudEnabled === true && state.hudInjectionMode !== "uia") ||
       (state.backdropEnabled && (state.hostThemeMode === "inject" || state.hostThemeMode === "cdp"))
     );
     onToast?.(
@@ -1209,7 +1209,7 @@ export function createThemeStudio({
       syncGlobal: Boolean(state.syncGlobal),
       followHostTheme: Boolean(state.syncGlobal),
       backdropEnabled: Boolean(state.backdropEnabled),
-      hudEnabled: state.hudEnabled !== false,
+      hudEnabled: Boolean(state.hudEnabled),
       hudInjectionMode: state.hudInjectionMode || "asar",
       hudAutoReinject: state.hudAutoReinject !== false,
       hostThemeMode:
@@ -1691,7 +1691,7 @@ export function createThemeStudio({
       }
     }
 
-    const hudEnabled = state.hudEnabled !== false;
+    const hudEnabled = state.hudEnabled === true;
     const hudMode = state.hudInjectionMode || "asar";
     const autoReinject = state.hudAutoReinject !== false;
     const nativeAlive = Boolean(nh.heartbeat?.alive);
@@ -2960,7 +2960,9 @@ export function createThemeStudio({
     const onClearClick = () => {
       mutationSeq += 1;
       state.activeWallpaperId = null;
+      state.backdropEnabled = false;
       renderWallpaperThumbs();
+      renderBackdropCompanion();
       applyTheme();
       persistTheme({ silent: true });
     };
@@ -3196,6 +3198,7 @@ export function createThemeStudio({
       if (res?.themeState) hydrateThemeState(res.themeState);
       state.backdropStatus = {
         ...(state.backdropStatus || {}),
+        ...(res?.backdropStatus ? res.backdropStatus : {}),
         ...(res?.cdp ? { cdp: res.cdp } : {}),
         ...(res?.nativeHud ? { nativeHud: res.nativeHud } : {}),
       };
@@ -3216,7 +3219,7 @@ export function createThemeStudio({
   if (nativeHudEnableBtn) {
     const onHudEnable = () => {
       mutationSeq += 1;
-      state.hudEnabled = !(state.hudEnabled !== false);
+      state.hudEnabled = !(state.hudEnabled === true);
       renderBackdropCompanion();
       void runNativeHudAction(
         { action: "config", hudEnabled: state.hudEnabled },
@@ -3273,6 +3276,7 @@ export function createThemeStudio({
         if (res?.themeState) hydrateThemeState(res.themeState);
         state.backdropStatus = {
           ...(state.backdropStatus || {}),
+          ...(res?.backdropStatus ? res.backdropStatus : {}),
           ...(res?.cdp ? { cdp: res.cdp } : {}),
           ...(res?.nativeHud ? { nativeHud: res.nativeHud } : {}),
         };
@@ -3312,6 +3316,7 @@ export function createThemeStudio({
         if (res?.themeState) hydrateThemeState(res.themeState);
         state.backdropStatus = {
           ...(state.backdropStatus || {}),
+          ...(res?.backdropStatus ? res.backdropStatus : {}),
           ...(res?.cdp ? { cdp: res.cdp } : {}),
           ...(res?.nativeHud ? { nativeHud: res.nativeHud } : {}),
         };
