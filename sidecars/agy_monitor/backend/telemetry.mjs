@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { readSqliteFileFingerprint } from './paths.mjs';
 import { estimateTokens } from './presets_builtin.mjs';
 import {
   SAFETY_AUDIT_MODEL_ID,
@@ -363,12 +364,89 @@ export function classifyUpstreamModelStatus(expectedDefaultModel, upstreamModelI
   return 'match';
 }
 
+const MAX_TELEMETRY_DB_CACHES = 6;
+const MAX_TELEMETRY_SUBCACHE = 64;
+const LIVE_RANGE_BUCKET_MS = 60_000;
+
+const telemetryDbCache = new Map();
+const telemetryCacheStats = {
+  snapshotHits: 0,
+  snapshotMisses: 0,
+  aggHits: 0,
+  aggMisses: 0,
+  batchHudHits: 0,
+  batchHudMisses: 0,
+  dbOpens: 0,
+};
+
+export function getTelemetryCacheStats() {
+  return { ...telemetryCacheStats };
+}
+
+function setBoundedMap(map, key, value, maxSize = MAX_TELEMETRY_SUBCACHE) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function createTelemetryDbCacheEntry(fileFp, scanEtag = 'empty') {
+  return {
+    fileFp,
+    scanEtag,
+    latestMetrics: new Map(),
+    availableModelsFromLogs: null,
+    usageByKey: new Map(),
+    hotspotsFallbackByKey: new Map(),
+    batchHudByKey: new Map(),
+  };
+}
+
+function syncTelemetryDbCacheEntry(resolvedDbPath, fileFp, scanEtag) {
+  if (!resolvedDbPath || !fileFp) return null;
+  const prev = telemetryDbCache.get(resolvedDbPath);
+  if (prev && prev.fileFp === fileFp) {
+    prev.scanEtag = scanEtag;
+    return prev;
+  }
+  if (prev && scanEtag && scanEtag !== 'empty' && prev.scanEtag === scanEtag) {
+    // Harmless DB touch (e.g. WAL checkpoint) without scanEtag change:
+    // preserve heavy step_ledger / safety_audit_ledger aggregations while refreshing latest rows.
+    prev.fileFp = fileFp;
+    prev.latestMetrics.clear();
+    prev.batchHudByKey.clear();
+    return prev;
+  }
+  const next = createTelemetryDbCacheEntry(fileFp, scanEtag);
+  setBoundedMap(telemetryDbCache, resolvedDbPath, next, MAX_TELEMETRY_DB_CACHES);
+  return next;
+}
+
+function cloneTokenModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return [];
+  return models.map((m) => (m.auditMeta ? { ...m, auditMeta: { ...m.auditMeta } } : { ...m }));
+}
+
+function cloneAvailableModels(models) {
+  if (!Array.isArray(models) || models.length === 0) return [];
+  return models.map((m) => ({ ...m }));
+}
+
+function cloneHotspots(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  return items.map((item) => ({ ...item }));
+}
+
 function openReadOnlyCacheDb(cacheDbPath) {
   if (!cacheDbPath || !fs.existsSync(cacheDbPath)) return null;
   try {
     const db = new DatabaseSync(cacheDbPath, { readOnly: true, timeout: 1500 });
+    telemetryCacheStats.dbOpens += 1;
     try {
-      db.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = FILE;');
+      db.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = MEMORY;');
     } catch {
       // Ignore pragma restriction on read-only DB
     }
@@ -390,6 +468,8 @@ export function clearTelemetryTransientCaches() {
   schemaHasStepUpstreamCache.clear();
   schemaHasSafetyAuditCache.clear();
   schemaHasSafetyExtraColsCache.clear();
+  telemetryDbCache.clear();
+  HOTSPOT_TRANSCRIPT_CACHE.clear();
 }
 
 function dbHasSafetyAuditTable(db, cacheDbPath) {
@@ -533,7 +613,8 @@ export function computeIdleCacheGuard({
 }
 
 export async function queryTelemetrySnapshot(cacheDbPath, storage, paths, opts = {}) {
-  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  const hasExplicitNow = typeof opts.nowMs === 'number';
+  const nowMs = hasExplicitNow ? opts.nowMs : Date.now();
   const prefs = (await storage?.getPrefs?.()) || {};
   const rulesAddonTokens = await readRulesAddonTokens(paths);
 
@@ -550,7 +631,33 @@ export async function queryTelemetrySnapshot(cacheDbPath, storage, paths, opts =
     ? [...new Set(opts.topLevelConvIds.map((id) => String(id || '').trim()).filter(Boolean))]
     : null;
 
-  const db = openReadOnlyCacheDb(cacheDbPath);
+  const resolvedDbPath = cacheDbPath ? path.resolve(cacheDbPath) : '';
+  const fileFp = resolvedDbPath ? readSqliteFileFingerprint(resolvedDbPath) : '';
+  if (resolvedDbPath && !fileFp && !fs.existsSync(resolvedDbPath)) {
+    telemetryDbCache.delete(resolvedDbPath);
+  }
+  const topLevelKey = topLevelConvIds === null ? '*' : topLevelConvIds.join(',');
+  const latestKey = `${requestedConvId}|${isExplicitConvId ? 1 : 0}|${topLevelKey}`;
+  const rangeNowMs =
+    !hasExplicitNow && range !== 'today'
+      ? Math.floor(nowMs / LIVE_RANGE_BUCKET_MS) * LIVE_RANGE_BUCKET_MS
+      : nowMs;
+  const sinceMs = getRangeStartMs(range, rangeNowMs);
+  const appDataDir = opts.appDataDir || inferAppDataDirFromCacheDb(cacheDbPath);
+
+  let dbEntry = resolvedDbPath ? telemetryDbCache.get(resolvedDbPath) : null;
+  const fileFpMatched = Boolean(fileFp && dbEntry && dbEntry.fileFp === fileFp);
+
+  let db = null;
+  let usedDb = false;
+  const ensureDb = () => {
+    if (!db) {
+      db = openReadOnlyCacheDb(cacheDbPath);
+      if (db) usedDb = true;
+    }
+    return db;
+  };
+
   try {
     let scanEtag = 'empty';
     let targetConvId = requestedConvId;
@@ -559,335 +666,392 @@ export async function queryTelemetrySnapshot(cacheDbPath, storage, paths, opts =
     let tokenModels = [];
     let latestSpeedRow = null;
     let latestModelRow = null;
+    let dbAvailable = fileFpMatched;
 
-    if (db) {
-      try {
-        const metaRow = db.prepare(`SELECT value FROM scan_meta WHERE key = 'etag'`).get();
-        if (metaRow?.value) scanEtag = metaRow.value;
+    try {
+      if (fileFpMatched && dbEntry.latestMetrics.has(latestKey)) {
+        const cachedLatest = dbEntry.latestMetrics.get(latestKey);
+        scanEtag = dbEntry.scanEtag;
+        targetConvId = cachedLatest.targetConvId;
+        targetRow = cachedLatest.targetRow;
+        latestSpeedRow = cachedLatest.latestSpeedRow;
+        latestModelRow = cachedLatest.latestModelRow;
+      } else {
+        const conn = ensureDb();
+        if (conn) {
+          dbAvailable = true;
+          const metaRow = conn.prepare(`SELECT value FROM scan_meta WHERE key = 'etag'`).get();
+          if (metaRow?.value) scanEtag = metaRow.value;
 
-        if (targetConvId) {
-          targetRow = db
-            .prepare(`SELECT * FROM conv_latest_metrics WHERE conv_id = ?`)
-            .get(targetConvId);
-        } else if (!isExplicitConvId) {
-          // Follow Latest fallback: strictly filter to top-level conversations when catalog is provided
-          // so background subagent / swarm sessions never hijack the main context panel.
-          if (topLevelConvIds !== null) {
-            if (topLevelConvIds.length > 0) {
-              const placeholders = topLevelConvIds.map(() => '?').join(', ');
-              targetRow = db
-                .prepare(
-                  `SELECT * FROM conv_latest_metrics
-                   WHERE conv_id IN (${placeholders})
-                   ORDER BY last_step_at_ms DESC
-                   LIMIT 1`
-                )
-                .get(...topLevelConvIds);
+          dbEntry = syncTelemetryDbCacheEntry(resolvedDbPath, fileFp, scanEtag);
+
+          if (targetConvId) {
+            targetRow = conn
+              .prepare(`SELECT * FROM conv_latest_metrics WHERE conv_id = ?`)
+              .get(targetConvId);
+          } else if (!isExplicitConvId) {
+            // Follow Latest fallback: strictly filter to top-level conversations when catalog is provided
+            // so background subagent / swarm sessions never hijack the main context panel.
+            if (topLevelConvIds !== null) {
+              if (topLevelConvIds.length > 0) {
+                const placeholders = topLevelConvIds.map(() => '?').join(', ');
+                targetRow = conn
+                  .prepare(
+                    `SELECT * FROM conv_latest_metrics
+                     WHERE conv_id IN (${placeholders})
+                     ORDER BY last_step_at_ms DESC
+                     LIMIT 1`
+                  )
+                  .get(...topLevelConvIds);
+              }
+            } else {
+              targetRow = conn
+                .prepare(`SELECT * FROM conv_latest_metrics ORDER BY last_step_at_ms DESC LIMIT 1`)
+                .get();
             }
-          } else {
-            targetRow = db
-              .prepare(`SELECT * FROM conv_latest_metrics ORDER BY last_step_at_ms DESC LIMIT 1`)
+            if (targetRow) {
+              targetConvId = targetRow.conv_id;
+            }
+          }
+
+          const hasUpstreamModelCols = dbHasUpstreamModelCols(conn, cacheDbPath);
+          const latestModelSelect = hasUpstreamModelCols
+            ? `latest_model, latest_upstream_model, latest_requested_model, latest_requested_label`
+            : `latest_model, NULL AS latest_upstream_model, NULL AS latest_requested_model, NULL AS latest_requested_label`;
+          const latestModelWhere = hasUpstreamModelCols
+            ? `((latest_upstream_model IS NOT NULL AND TRIM(latest_upstream_model) != '') OR (latest_model IS NOT NULL AND TRIM(latest_model) != ''))`
+            : `(latest_model IS NOT NULL AND TRIM(latest_model) != '')`;
+
+          if (topLevelConvIds !== null && topLevelConvIds.length > 0) {
+            const placeholders = topLevelConvIds.map(() => '?').join(', ');
+            latestSpeedRow = conn
+              .prepare(
+                `SELECT latest_speed_tok_s, avg_speed_tok_s, speed_source
+                 FROM conv_latest_metrics
+                 WHERE latest_speed_tok_s IS NOT NULL AND conv_id IN (${placeholders})
+                 ORDER BY speed_at_ms DESC
+                 LIMIT 1`
+              )
+              .get(...topLevelConvIds);
+
+            latestModelRow = conn
+              .prepare(
+                `SELECT ${latestModelSelect}
+                 FROM conv_latest_metrics
+                 WHERE ${latestModelWhere} AND conv_id IN (${placeholders})
+                 ORDER BY latest_model_at_ms DESC
+                 LIMIT 1`
+              )
+              .get(...topLevelConvIds);
+          } else if (topLevelConvIds === null) {
+            latestSpeedRow = conn
+              .prepare(
+                `SELECT latest_speed_tok_s, avg_speed_tok_s, speed_source
+                 FROM conv_latest_metrics
+                 WHERE latest_speed_tok_s IS NOT NULL
+                 ORDER BY speed_at_ms DESC
+                 LIMIT 1`
+              )
+              .get();
+
+            latestModelRow = conn
+              .prepare(
+                `SELECT ${latestModelSelect}
+                 FROM conv_latest_metrics
+                 WHERE ${latestModelWhere}
+                 ORDER BY latest_model_at_ms DESC
+                 LIMIT 1`
+              )
               .get();
           }
-          if (targetRow) {
-            targetConvId = targetRow.conv_id;
+
+          if (dbEntry) {
+            setBoundedMap(
+              dbEntry.latestMetrics,
+              latestKey,
+              { targetConvId, targetRow, latestSpeedRow, latestModelRow },
+              MAX_TELEMETRY_SUBCACHE,
+            );
           }
         }
-
-        const hasUpstreamModelCols = dbHasUpstreamModelCols(db, cacheDbPath);
-        const latestModelSelect = hasUpstreamModelCols
-          ? `latest_model, latest_upstream_model, latest_requested_model, latest_requested_label`
-          : `latest_model, NULL AS latest_upstream_model, NULL AS latest_requested_model, NULL AS latest_requested_label`;
-        const latestModelWhere = hasUpstreamModelCols
-          ? `((latest_upstream_model IS NOT NULL AND TRIM(latest_upstream_model) != '') OR (latest_model IS NOT NULL AND TRIM(latest_model) != ''))`
-          : `(latest_model IS NOT NULL AND TRIM(latest_model) != '')`;
-
-        if (topLevelConvIds !== null && topLevelConvIds.length > 0) {
-          const placeholders = topLevelConvIds.map(() => '?').join(', ');
-          latestSpeedRow = db
-            .prepare(
-              `SELECT latest_speed_tok_s, avg_speed_tok_s, speed_source
-               FROM conv_latest_metrics
-               WHERE latest_speed_tok_s IS NOT NULL AND conv_id IN (${placeholders})
-               ORDER BY speed_at_ms DESC
-               LIMIT 1`
-            )
-            .get(...topLevelConvIds);
-
-          latestModelRow = db
-            .prepare(
-              `SELECT ${latestModelSelect}
-               FROM conv_latest_metrics
-               WHERE ${latestModelWhere} AND conv_id IN (${placeholders})
-               ORDER BY latest_model_at_ms DESC
-               LIMIT 1`
-            )
-            .get(...topLevelConvIds);
-        } else if (topLevelConvIds === null) {
-          latestSpeedRow = db
-            .prepare(
-              `SELECT latest_speed_tok_s, avg_speed_tok_s, speed_source
-               FROM conv_latest_metrics
-               WHERE latest_speed_tok_s IS NOT NULL
-               ORDER BY speed_at_ms DESC
-               LIMIT 1`
-            )
-            .get();
-
-          latestModelRow = db
-            .prepare(
-              `SELECT ${latestModelSelect}
-               FROM conv_latest_metrics
-               WHERE ${latestModelWhere}
-               ORDER BY latest_model_at_ms DESC
-               LIMIT 1`
-            )
-            .get();
-        }
-
-        if (!lightHudOnly) {
-          const hasStepUpstreamCol = dbHasStepLedgerUpstreamCol(db, cacheDbPath);
-          const effectiveModelExpr = hasStepUpstreamCol
-            ? `COALESCE(NULLIF(TRIM(upstream_model), ''), NULLIF(TRIM(model), ''))`
-            : `NULLIF(TRIM(model), '')`;
-
-          availableModelsFromLogs = db
-            .prepare(
-              `SELECT ${effectiveModelExpr} AS model, MAX(created_at_ms) AS lastSeen, COUNT(*) AS calls
-               FROM step_ledger
-               WHERE ${effectiveModelExpr} IS NOT NULL
-               GROUP BY ${effectiveModelExpr}
-               ORDER BY lastSeen DESC`
-            )
-            .all()
-            .map((r) => ({ id: r.model, calls: r.calls, lastSeenMs: r.lastSeen }));
-
-          const sinceMs = getRangeStartMs(range, nowMs);
-          const usageSql =
-            scope === 'current' && targetConvId
-              ? `SELECT COALESCE(${effectiveModelExpr}, '__unrecorded__') AS modelKey,
-                        CASE WHEN created_at_ms < ? THEN 0 ELSE 1 END AS phaseBucket,
-                        COUNT(*) AS calls,
-                        SUM(input_tokens) AS uncachedInput,
-                        SUM(cache_read_tokens) AS cacheRead,
-                        SUM(output_tokens) AS output
-                 FROM step_ledger
-                 WHERE step_type = 'PLANNER_RESPONSE'
-                   AND conv_id = ?
-                   AND created_at_ms >= ?
-                 GROUP BY modelKey, phaseBucket`
-              : `SELECT COALESCE(${effectiveModelExpr}, '__unrecorded__') AS modelKey,
-                        CASE WHEN created_at_ms < ? THEN 0 ELSE 1 END AS phaseBucket,
-                        COUNT(*) AS calls,
-                        SUM(input_tokens) AS uncachedInput,
-                        SUM(cache_read_tokens) AS cacheRead,
-                        SUM(output_tokens) AS output
-                 FROM step_ledger
-                 WHERE step_type = 'PLANNER_RESPONSE'
-                   AND created_at_ms >= ?
-                 GROUP BY modelKey, phaseBucket`;
-
-          const usageRows =
-            scope === 'current' && targetConvId
-              ? db.prepare(usageSql).all(PRICING_PHASE_DEC_2026_MS, targetConvId, sinceMs)
-              : db.prepare(usageSql).all(PRICING_PHASE_DEC_2026_MS, sinceMs);
-
-          const modelAccMap = new Map();
-          for (const r of usageRows) {
-            const modelName = r.modelKey;
-            const isUnrecorded = modelName === '__unrecorded__';
-            const uncachedInput = Number(r.uncachedInput || 0);
-            const cacheRead = Number(r.cacheRead || 0);
-            const output = Number(r.output || 0);
-            const phaseAtMs =
-              Number(r.phaseBucket) === 0 ? PRICING_PHASE_DEC_2026_MS - 1 : PRICING_PHASE_DEC_2026_MS;
-            const partCost = isUnrecorded
-              ? 0
-              : estimateModelCostUsd(modelName, uncachedInput, cacheRead, output, { atMs: phaseAtMs });
-            let acc = modelAccMap.get(modelName);
-            if (!acc) {
-              acc = {
-                model: modelName,
-                isUnrecorded,
-                calls: 0,
-                uncachedInput: 0,
-                cacheRead: 0,
-                output: 0,
-                costUsd: 0,
-              };
-              modelAccMap.set(modelName, acc);
-            }
-            acc.calls += Number(r.calls || 0);
-            acc.uncachedInput += uncachedInput;
-            acc.cacheRead += cacheRead;
-            acc.output += output;
-            acc.costUsd += partCost;
-          }
-
-          tokenModels = Array.from(modelAccMap.values())
-            .map((acc) => {
-              const totalTokens = acc.uncachedInput + acc.cacheRead + acc.output;
-              const totalIn = acc.uncachedInput + acc.cacheRead;
-              const cacheHitPct = totalIn > 0 ? Math.round((acc.cacheRead / totalIn) * 100) : 0;
-              return {
-                model: acc.model,
-                calls: acc.calls,
-                totalTokens,
-                estimatedCostUsd: acc.isUnrecorded ? null : Number(acc.costUsd.toFixed(4)),
-                isUnpriced: acc.isUnrecorded,
-                uncachedInput: acc.uncachedInput,
-                cacheRead: acc.cacheRead,
-                output: acc.output,
-                cacheHitPct,
-              };
-            })
-            .sort((a, b) => b.totalTokens - a.totalTokens);
-
-          if (dbHasSafetyAuditTable(db, cacheDbPath)) {
-            const hasExtraCols = dbHasSafetyAuditExtraCols(db, cacheDbPath);
-            const auditAliases = readAuditModelAliases(db);
-            const extraAggSelect = hasExtraCols
-              ? `SUM(CASE WHEN fallback != 0 THEN 1 ELSE 0 END) AS fallbackCalls,
-                 COALESCE(MAX(severity), 0) AS maxSeverity,`
-              : `0 AS fallbackCalls,
-                 0 AS maxSeverity,`;
-            const auditSql =
-              scope === 'current' && targetConvId
-                ? `SELECT stage,
-                          monitor_name,
-                          underlying_model,
-                          COUNT(*) AS calls,
-                          SUM(CASE WHEN triggered != 0 THEN 1 ELSE 0 END) AS triggeredCalls,
-                          SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errorCalls,
-                          ${extraAggSelect}
-                          COALESCE(SUM(duration_ms), 0) AS blockedMs,
-                          COALESCE(SUM(input_chars), 0) AS inputChars,
-                          COALESCE(SUM(output_chars), 0) AS outputChars,
-                          COALESCE(SUM(input_tokens), 0) AS inputTokens,
-                          COALESCE(SUM(output_tokens), 0) AS outputTokens
-                   FROM safety_audit_ledger
-                   WHERE conv_id = ?
-                     AND created_at_ms >= ?
-                   GROUP BY stage, monitor_name, underlying_model`
-                : `SELECT stage,
-                          monitor_name,
-                          underlying_model,
-                          COUNT(*) AS calls,
-                          SUM(CASE WHEN triggered != 0 THEN 1 ELSE 0 END) AS triggeredCalls,
-                          SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errorCalls,
-                          ${extraAggSelect}
-                          COALESCE(SUM(duration_ms), 0) AS blockedMs,
-                          COALESCE(SUM(input_chars), 0) AS inputChars,
-                          COALESCE(SUM(output_chars), 0) AS outputChars,
-                          COALESCE(SUM(input_tokens), 0) AS inputTokens,
-                          COALESCE(SUM(output_tokens), 0) AS outputTokens
-                   FROM safety_audit_ledger
-                   WHERE created_at_ms >= ?
-                   GROUP BY stage, monitor_name, underlying_model`;
-            const auditRows =
-              scope === 'current' && targetConvId
-                ? db.prepare(auditSql).all(targetConvId, sinceMs)
-                : db.prepare(auditSql).all(sinceMs);
-
-            if (auditRows.length > 0) {
-              const bySafetyModel = new Map();
-              for (const ar of auditRows) {
-                const stg = Number(ar.stage || 2);
-                const calls = Number(ar.calls || 0);
-                if (calls <= 0) continue;
-                const inTok = Math.max(0, Number(ar.inputTokens || 0));
-                const outTok = Math.max(0, Number(ar.outputTokens || 0));
-                const inChars = Math.max(0, Number(ar.inputChars || 0));
-                const outChars = Math.max(0, Number(ar.outputChars || 0));
-                const resolved = resolveSafetyModelDisplayId(
-                  ar.underlying_model,
-                  ar.monitor_name,
-                  auditAliases
-                );
-                const refCost = estimateSafetyAuditCostUsd(
-                  stg,
-                  resolved.resolvedModel || ar.underlying_model,
-                  inTok,
-                  outTok
-                );
-                let acc = bySafetyModel.get(resolved.safetyModelId);
-                if (!acc) {
-                  acc = {
-                    safetyModelId: resolved.safetyModelId,
-                    resolvedModel: resolved.resolvedModel,
-                    rawModel: resolved.rawModel,
-                    monitorName: String(ar.monitor_name || ''),
-                    stage: stg,
-                    calls: 0,
-                    triggeredCalls: 0,
-                    fallbackCalls: 0,
-                    errorCalls: 0,
-                    maxSeverity: 0,
-                    blockedMs: 0,
-                    inputChars: 0,
-                    outputChars: 0,
-                    inputTokens: 0,
-                    outputTokens: 0,
-                    refCostUsd: 0,
-                  };
-                  bySafetyModel.set(resolved.safetyModelId, acc);
-                }
-                if (stg > acc.stage) acc.stage = stg;
-                acc.calls += calls;
-                acc.triggeredCalls += Number(ar.triggeredCalls || 0);
-                acc.fallbackCalls += Number(ar.fallbackCalls || 0);
-                acc.errorCalls += Number(ar.errorCalls || 0);
-                acc.maxSeverity = Math.max(acc.maxSeverity, Number(ar.maxSeverity || 0));
-                acc.blockedMs += Math.max(0, Number(ar.blockedMs || 0));
-                acc.inputChars += inChars;
-                acc.outputChars += outChars;
-                acc.inputTokens += inTok;
-                acc.outputTokens += outTok;
-                acc.refCostUsd += refCost;
-              }
-
-              for (const acc of bySafetyModel.values()) {
-                if (acc.calls <= 0) continue;
-                tokenModels.push({
-                  model: acc.safetyModelId,
-                  totalTokens: acc.inputTokens + acc.outputTokens,
-                  estimatedCostUsd: null,
-                  isUnpriced: true,
-                  isEstimated: true,
-                  isSafetyAudit: true,
-                  uncachedInput: acc.inputTokens,
-                  cacheRead: 0,
-                  output: acc.outputTokens,
-                  cacheHitPct: 0,
-                  auditMeta: {
-                    calls: acc.calls,
-                    stage: acc.stage,
-                    rawModel: acc.rawModel,
-                    resolvedModel: acc.resolvedModel,
-                    monitorName: acc.monitorName,
-                    triggeredCalls: acc.triggeredCalls,
-                    fallbackCalls: acc.fallbackCalls,
-                    errorCalls: acc.errorCalls,
-                    maxSeverity: acc.maxSeverity,
-                    blockedMs: acc.blockedMs,
-                    avgDurationMs: acc.calls > 0 ? Math.round(acc.blockedMs / acc.calls) : 0,
-                    inputChars: acc.inputChars,
-                    outputChars: acc.outputChars,
-                    estInputLower: Math.round(acc.inputChars / 4),
-                    estInputUpper: Math.round(acc.inputChars / 3),
-                    estOutputLower: Math.round(acc.outputChars / 4),
-                    estOutputUpper: Math.round(acc.outputChars / 3),
-                    estimatedRefCostUsd: Number(acc.refCostUsd.toFixed(4)),
-                  },
-                });
-              }
-              tokenModels.sort((a, b) => b.totalTokens - a.totalTokens);
-            }
-          }
-        }
-      } catch {
-        // Transient SQLITE_BUSY or schema initialization race: degrade gracefully to empty telemetry
       }
+
+      if (!lightHudOnly && dbAvailable) {
+        if (dbEntry && Array.isArray(dbEntry.availableModelsFromLogs)) {
+          availableModelsFromLogs = cloneAvailableModels(dbEntry.availableModelsFromLogs);
+          telemetryCacheStats.aggHits += 1;
+        } else {
+          const conn = ensureDb();
+          if (conn) {
+            telemetryCacheStats.aggMisses += 1;
+            const hasStepUpstreamCol = dbHasStepLedgerUpstreamCol(conn, cacheDbPath);
+            const effectiveModelExpr = hasStepUpstreamCol
+              ? `COALESCE(NULLIF(TRIM(upstream_model), ''), NULLIF(TRIM(model), ''))`
+              : `NULLIF(TRIM(model), '')`;
+
+            const computedModels = conn
+              .prepare(
+                `SELECT ${effectiveModelExpr} AS model, MAX(created_at_ms) AS lastSeen, COUNT(*) AS calls
+                 FROM step_ledger
+                 WHERE ${effectiveModelExpr} IS NOT NULL
+                 GROUP BY ${effectiveModelExpr}
+                 ORDER BY lastSeen DESC`
+              )
+              .all()
+              .map((r) => ({ id: r.model, calls: r.calls, lastSeenMs: r.lastSeen }));
+
+            if (dbEntry) {
+              dbEntry.availableModelsFromLogs = computedModels;
+            }
+            availableModelsFromLogs = cloneAvailableModels(computedModels);
+          }
+        }
+
+        const effScopeKey = scope === 'current' && targetConvId ? `current:${targetConvId}` : 'global';
+        const usageKey = `${effScopeKey}|${range}|${sinceMs}`;
+        if (dbEntry && dbEntry.usageByKey.has(usageKey)) {
+          tokenModels = cloneTokenModels(dbEntry.usageByKey.get(usageKey));
+          telemetryCacheStats.aggHits += 1;
+        } else {
+          const conn = ensureDb();
+          if (conn) {
+            telemetryCacheStats.aggMisses += 1;
+            const hasStepUpstreamCol = dbHasStepLedgerUpstreamCol(conn, cacheDbPath);
+            const effectiveModelExpr = hasStepUpstreamCol
+              ? `COALESCE(NULLIF(TRIM(upstream_model), ''), NULLIF(TRIM(model), ''))`
+              : `NULLIF(TRIM(model), '')`;
+
+            const usageSql =
+              scope === 'current' && targetConvId
+                ? `SELECT COALESCE(${effectiveModelExpr}, '__unrecorded__') AS modelKey,
+                          CASE WHEN created_at_ms < ? THEN 0 ELSE 1 END AS phaseBucket,
+                          COUNT(*) AS calls,
+                          SUM(input_tokens) AS uncachedInput,
+                          SUM(cache_read_tokens) AS cacheRead,
+                          SUM(output_tokens) AS output
+                   FROM step_ledger
+                   WHERE step_type = 'PLANNER_RESPONSE'
+                     AND conv_id = ?
+                     AND created_at_ms >= ?
+                   GROUP BY modelKey, phaseBucket`
+                : `SELECT COALESCE(${effectiveModelExpr}, '__unrecorded__') AS modelKey,
+                          CASE WHEN created_at_ms < ? THEN 0 ELSE 1 END AS phaseBucket,
+                          COUNT(*) AS calls,
+                          SUM(input_tokens) AS uncachedInput,
+                          SUM(cache_read_tokens) AS cacheRead,
+                          SUM(output_tokens) AS output
+                   FROM step_ledger
+                   WHERE step_type = 'PLANNER_RESPONSE'
+                     AND created_at_ms >= ?
+                   GROUP BY modelKey, phaseBucket`;
+
+            const usageRows =
+              scope === 'current' && targetConvId
+                ? conn.prepare(usageSql).all(PRICING_PHASE_DEC_2026_MS, targetConvId, sinceMs)
+                : conn.prepare(usageSql).all(PRICING_PHASE_DEC_2026_MS, sinceMs);
+
+            const modelAccMap = new Map();
+            for (const r of usageRows) {
+              const modelName = r.modelKey;
+              const isUnrecorded = modelName === '__unrecorded__';
+              const uncachedInput = Number(r.uncachedInput || 0);
+              const cacheRead = Number(r.cacheRead || 0);
+              const output = Number(r.output || 0);
+              const phaseAtMs =
+                Number(r.phaseBucket) === 0 ? PRICING_PHASE_DEC_2026_MS - 1 : PRICING_PHASE_DEC_2026_MS;
+              const partCost = isUnrecorded
+                ? 0
+                : estimateModelCostUsd(modelName, uncachedInput, cacheRead, output, { atMs: phaseAtMs });
+              let acc = modelAccMap.get(modelName);
+              if (!acc) {
+                acc = {
+                  model: modelName,
+                  isUnrecorded,
+                  calls: 0,
+                  uncachedInput: 0,
+                  cacheRead: 0,
+                  output: 0,
+                  costUsd: 0,
+                };
+                modelAccMap.set(modelName, acc);
+              }
+              acc.calls += Number(r.calls || 0);
+              acc.uncachedInput += uncachedInput;
+              acc.cacheRead += cacheRead;
+              acc.output += output;
+              acc.costUsd += partCost;
+            }
+
+            const computedTokenModels = Array.from(modelAccMap.values())
+              .map((acc) => {
+                const totalTokens = acc.uncachedInput + acc.cacheRead + acc.output;
+                const totalIn = acc.uncachedInput + acc.cacheRead;
+                const cacheHitPct = totalIn > 0 ? Math.round((acc.cacheRead / totalIn) * 100) : 0;
+                return {
+                  model: acc.model,
+                  calls: acc.calls,
+                  totalTokens,
+                  estimatedCostUsd: acc.isUnrecorded ? null : Number(acc.costUsd.toFixed(4)),
+                  isUnpriced: acc.isUnrecorded,
+                  uncachedInput: acc.uncachedInput,
+                  cacheRead: acc.cacheRead,
+                  output: acc.output,
+                  cacheHitPct,
+                };
+              })
+              .sort((a, b) => b.totalTokens - a.totalTokens);
+
+            if (dbHasSafetyAuditTable(conn, cacheDbPath)) {
+              const hasExtraCols = dbHasSafetyAuditExtraCols(conn, cacheDbPath);
+              const auditAliases = readAuditModelAliases(conn);
+              const extraAggSelect = hasExtraCols
+                ? `SUM(CASE WHEN fallback != 0 THEN 1 ELSE 0 END) AS fallbackCalls,
+                   COALESCE(MAX(severity), 0) AS maxSeverity,`
+                : `0 AS fallbackCalls,
+                   0 AS maxSeverity,`;
+              const auditSql =
+                scope === 'current' && targetConvId
+                  ? `SELECT stage,
+                            monitor_name,
+                            underlying_model,
+                            COUNT(*) AS calls,
+                            SUM(CASE WHEN triggered != 0 THEN 1 ELSE 0 END) AS triggeredCalls,
+                            SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errorCalls,
+                            ${extraAggSelect}
+                            COALESCE(SUM(duration_ms), 0) AS blockedMs,
+                            COALESCE(SUM(input_chars), 0) AS inputChars,
+                            COALESCE(SUM(output_chars), 0) AS outputChars,
+                            COALESCE(SUM(input_tokens), 0) AS inputTokens,
+                            COALESCE(SUM(output_tokens), 0) AS outputTokens
+                     FROM safety_audit_ledger
+                     WHERE conv_id = ?
+                       AND created_at_ms >= ?
+                     GROUP BY stage, monitor_name, underlying_model`
+                  : `SELECT stage,
+                            monitor_name,
+                            underlying_model,
+                            COUNT(*) AS calls,
+                            SUM(CASE WHEN triggered != 0 THEN 1 ELSE 0 END) AS triggeredCalls,
+                            SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END) AS errorCalls,
+                            ${extraAggSelect}
+                            COALESCE(SUM(duration_ms), 0) AS blockedMs,
+                            COALESCE(SUM(input_chars), 0) AS inputChars,
+                            COALESCE(SUM(output_chars), 0) AS outputChars,
+                            COALESCE(SUM(input_tokens), 0) AS inputTokens,
+                            COALESCE(SUM(output_tokens), 0) AS outputTokens
+                     FROM safety_audit_ledger
+                     WHERE created_at_ms >= ?
+                     GROUP BY stage, monitor_name, underlying_model`;
+              const auditRows =
+                scope === 'current' && targetConvId
+                  ? conn.prepare(auditSql).all(targetConvId, sinceMs)
+                  : conn.prepare(auditSql).all(sinceMs);
+
+              if (auditRows.length > 0) {
+                const bySafetyModel = new Map();
+                for (const ar of auditRows) {
+                  const stg = Number(ar.stage || 2);
+                  const calls = Number(ar.calls || 0);
+                  if (calls <= 0) continue;
+                  const inTok = Math.max(0, Number(ar.inputTokens || 0));
+                  const outTok = Math.max(0, Number(ar.outputTokens || 0));
+                  const inChars = Math.max(0, Number(ar.inputChars || 0));
+                  const outChars = Math.max(0, Number(ar.outputChars || 0));
+                  const resolved = resolveSafetyModelDisplayId(
+                    ar.underlying_model,
+                    ar.monitor_name,
+                    auditAliases
+                  );
+                  const refCost = estimateSafetyAuditCostUsd(
+                    stg,
+                    resolved.resolvedModel || ar.underlying_model,
+                    inTok,
+                    outTok
+                  );
+                  let acc = bySafetyModel.get(resolved.safetyModelId);
+                  if (!acc) {
+                    acc = {
+                      safetyModelId: resolved.safetyModelId,
+                      resolvedModel: resolved.resolvedModel,
+                      rawModel: resolved.rawModel,
+                      monitorName: String(ar.monitor_name || ''),
+                      stage: stg,
+                      calls: 0,
+                      triggeredCalls: 0,
+                      fallbackCalls: 0,
+                      errorCalls: 0,
+                      maxSeverity: 0,
+                      blockedMs: 0,
+                      inputChars: 0,
+                      outputChars: 0,
+                      inputTokens: 0,
+                      outputTokens: 0,
+                      refCostUsd: 0,
+                    };
+                    bySafetyModel.set(resolved.safetyModelId, acc);
+                  }
+                  if (stg > acc.stage) acc.stage = stg;
+                  acc.calls += calls;
+                  acc.triggeredCalls += Number(ar.triggeredCalls || 0);
+                  acc.fallbackCalls += Number(ar.fallbackCalls || 0);
+                  acc.errorCalls += Number(ar.errorCalls || 0);
+                  acc.maxSeverity = Math.max(acc.maxSeverity, Number(ar.maxSeverity || 0));
+                  acc.blockedMs += Math.max(0, Number(ar.blockedMs || 0));
+                  acc.inputChars += inChars;
+                  acc.outputChars += outChars;
+                  acc.inputTokens += inTok;
+                  acc.outputTokens += outTok;
+                  acc.refCostUsd += refCost;
+                }
+
+                for (const acc of bySafetyModel.values()) {
+                  if (acc.calls <= 0) continue;
+                  computedTokenModels.push({
+                    model: acc.safetyModelId,
+                    totalTokens: acc.inputTokens + acc.outputTokens,
+                    estimatedCostUsd: null,
+                    isUnpriced: true,
+                    isEstimated: true,
+                    isSafetyAudit: true,
+                    uncachedInput: acc.inputTokens,
+                    cacheRead: 0,
+                    output: acc.outputTokens,
+                    cacheHitPct: 0,
+                    auditMeta: {
+                      calls: acc.calls,
+                      stage: acc.stage,
+                      rawModel: acc.rawModel,
+                      resolvedModel: acc.resolvedModel,
+                      monitorName: acc.monitorName,
+                      triggeredCalls: acc.triggeredCalls,
+                      fallbackCalls: acc.fallbackCalls,
+                      errorCalls: acc.errorCalls,
+                      maxSeverity: acc.maxSeverity,
+                      blockedMs: acc.blockedMs,
+                      avgDurationMs: acc.calls > 0 ? Math.round(acc.blockedMs / acc.calls) : 0,
+                      inputChars: acc.inputChars,
+                      outputChars: acc.outputChars,
+                      estInputLower: Math.round(acc.inputChars / 4),
+                      estInputUpper: Math.round(acc.inputChars / 3),
+                      estOutputLower: Math.round(acc.outputChars / 4),
+                      estOutputUpper: Math.round(acc.outputChars / 3),
+                      estimatedRefCostUsd: Number(acc.refCostUsd.toFixed(4)),
+                    },
+                  });
+                }
+                computedTokenModels.sort((a, b) => b.totalTokens - a.totalTokens);
+              }
+            }
+
+            if (dbEntry) {
+              setBoundedMap(dbEntry.usageByKey, usageKey, computedTokenModels, MAX_TELEMETRY_SUBCACHE);
+            }
+            tokenModels = cloneTokenModels(computedTokenModels);
+          }
+        }
+      }
+    } catch {
+      // Transient SQLITE_BUSY or schema initialization race: degrade gracefully to empty telemetry
     }
 
     // Build honest context pie segments preserving totalUsed exactness
@@ -999,15 +1163,41 @@ export async function queryTelemetrySnapshot(cacheDbPath, storage, paths, opts =
       upstreamModelId
     );
 
-    const topConsumers =
-      targetConvId && totalUsed > 0 && db
-        ? queryContextHotspotsFromDb(db, {
-            convId: targetConvId,
-            totalUsed,
-            appDataDir: opts.appDataDir || inferAppDataDirFromCacheDb(cacheDbPath),
-            limit: 5,
-          })
-        : [];
+    let topConsumers = [];
+    if (targetConvId && totalUsed > 0 && dbAvailable) {
+      const fromTranscript = queryTranscriptContextHotspots({
+        convId: targetConvId,
+        totalUsed,
+        appDataDir,
+        limit: 5,
+      });
+      if (fromTranscript !== null) {
+        topConsumers = fromTranscript;
+      } else {
+        const hsKey = `${targetConvId}|${totalUsed}`;
+        if (dbEntry && dbEntry.hotspotsFallbackByKey.has(hsKey)) {
+          topConsumers = cloneHotspots(dbEntry.hotspotsFallbackByKey.get(hsKey));
+        } else {
+          const conn = ensureDb();
+          if (conn) {
+            const computed = queryStepLedgerContextHotspotsFromDb(conn, {
+              convId: targetConvId,
+              totalUsed,
+              limit: 5,
+            });
+            if (dbEntry) {
+              setBoundedMap(dbEntry.hotspotsFallbackByKey, hsKey, computed, MAX_TELEMETRY_SUBCACHE);
+            }
+            topConsumers = cloneHotspots(computed);
+          }
+        }
+      }
+    }
+
+    if (dbAvailable) {
+      if (usedDb) telemetryCacheStats.snapshotMisses += 1;
+      else telemetryCacheStats.snapshotHits += 1;
+    }
 
     const etagSeed = `${scanEtag}|${targetConvId}|${isExplicitConvId ? 1 : 0}|${scope}|${range}|${windowCap}|${rulesAddonTokens}|${prefs.activePromptId || ''}|${upstreamModelId || ''}|${upstreamModelStatus}`;
     const etag = crypto.createHash('sha1').update(etagSeed).digest('hex').slice(0, 12);
@@ -1082,33 +1272,56 @@ export function queryBatchConvHudMetrics(cacheDbPath, sessions = [], windowCap =
   const top = sessions.filter((s) => s && s.id).slice(0, 16);
   if (top.length === 0) return [];
 
-  const db = openReadOnlyCacheDb(cacheDbPath);
-  const byId = new Map();
-  if (db) {
-    try {
-      const upstreamSelect = dbHasUpstreamModelCols(db, cacheDbPath)
-        ? 'latest_upstream_model'
-        : 'NULL AS latest_upstream_model';
-      const ids = top.map((s) => String(s.id));
-      const placeholders = ids.map(() => '?').join(', ');
-      const rows = db
-        .prepare(
-          `SELECT conv_id, latest_model, ${upstreamSelect}, latest_context_tokens, latest_speed_tok_s,
-                  latest_uncached_input, latest_cache_read
-           FROM conv_latest_metrics
-           WHERE conv_id IN (${placeholders})`,
-        )
-        .all(...ids);
-      for (const r of rows) {
-        if (r && r.conv_id) byId.set(String(r.conv_id), r);
-      }
-    } catch {
-      // Non-fatal SQLite read error
-    } finally {
+  const ids = top.map((s) => String(s.id));
+  const batchKey = ids.join(',');
+  const resolvedDbPath = cacheDbPath ? path.resolve(cacheDbPath) : '';
+  const fileFp = resolvedDbPath ? readSqliteFileFingerprint(resolvedDbPath) : '';
+  let byId = null;
+
+  if (resolvedDbPath && fileFp) {
+    const cachedDb = telemetryDbCache.get(resolvedDbPath);
+    if (cachedDb && cachedDb.fileFp === fileFp && cachedDb.batchHudByKey.has(batchKey)) {
+      telemetryCacheStats.batchHudHits += 1;
+      byId = cachedDb.batchHudByKey.get(batchKey);
+    }
+  }
+
+  if (!byId) {
+    byId = new Map();
+    const db = openReadOnlyCacheDb(cacheDbPath);
+    if (db) {
+      telemetryCacheStats.batchHudMisses += 1;
       try {
-        db.close();
+        const upstreamSelect = dbHasUpstreamModelCols(db, cacheDbPath)
+          ? 'latest_upstream_model'
+          : 'NULL AS latest_upstream_model';
+        const placeholders = ids.map(() => '?').join(', ');
+        const rows = db
+          .prepare(
+            `SELECT conv_id, latest_model, ${upstreamSelect}, latest_context_tokens, latest_speed_tok_s,
+                    latest_uncached_input, latest_cache_read
+             FROM conv_latest_metrics
+             WHERE conv_id IN (${placeholders})`,
+          )
+          .all(...ids);
+        for (const r of rows) {
+          if (r && r.conv_id) byId.set(String(r.conv_id), r);
+        }
+        if (resolvedDbPath && fileFp) {
+          const metaRow = db.prepare(`SELECT value FROM scan_meta WHERE key = 'etag'`).get();
+          const entry = syncTelemetryDbCacheEntry(resolvedDbPath, fileFp, metaRow?.value || 'empty');
+          if (entry) {
+            setBoundedMap(entry.batchHudByKey, batchKey, byId, MAX_TELEMETRY_SUBCACHE);
+          }
+        }
       } catch {
-        // ignore
+        // Non-fatal SQLite read error
+      } finally {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -2808,7 +3021,7 @@ function parseHotspotsFromTranscript(filePath, limit = 5) {
   }
 }
 
-function queryContextHotspotsFromDb(db, { convId, totalUsed = 0, appDataDir = '', limit = 5 } = {}) {
+function queryTranscriptContextHotspots({ convId, totalUsed = 0, appDataDir = '', limit = 5 } = {}) {
   const safeLimit = Math.max(1, Math.min(10, Number(limit) || 5));
   if (!convId || convId === '__new_conversation__') return [];
 
@@ -2824,6 +3037,12 @@ function queryContextHotspotsFromDb(db, { convId, totalUsed = 0, appDataDir = ''
       }));
     }
   }
+  return null;
+}
+
+function queryStepLedgerContextHotspotsFromDb(db, { convId, totalUsed = 0, limit = 5 } = {}) {
+  const safeLimit = Math.max(1, Math.min(10, Number(limit) || 5));
+  if (!convId || convId === '__new_conversation__' || !db) return [];
 
   // Fallback: derive top context-expanding turns directly from step_ledger deltas
   try {
@@ -2904,6 +3123,12 @@ function queryContextHotspotsFromDb(db, { convId, totalUsed = 0, appDataDir = ''
   } catch {
     return [];
   }
+}
+
+function queryContextHotspotsFromDb(db, { convId, totalUsed = 0, appDataDir = '', limit = 5 } = {}) {
+  const fromTranscript = queryTranscriptContextHotspots({ convId, totalUsed, appDataDir, limit });
+  if (fromTranscript !== null) return fromTranscript;
+  return queryStepLedgerContextHotspotsFromDb(db, { convId, totalUsed, limit });
 }
 
 export function queryContextHotspots(cacheDbPath, { convId = '', appDataDir = '', limit = 5 } = {}) {

@@ -338,7 +338,7 @@ export function detectBurnAnomaliesFromDb(
   let db = null;
   try {
     db = new DatabaseSync(cacheDbPath, { open: true, readOnly: true });
-    db.exec('PRAGMA busy_timeout = 1000');
+    db.exec('PRAGMA busy_timeout = 1000; PRAGMA temp_store = MEMORY;');
   } catch {
     return [];
   }

@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -348,4 +348,87 @@ export function isSameEntrypoint(argvPath, moduleUrlOrPath) {
       ? candidatePath.toLowerCase() === modulePath.toLowerCase()
       : candidatePath === modulePath;
   }
+}
+
+function readFileSliceSync(filePath, offset, length) {
+  let fd = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buf, 0, length, offset);
+    return bytesRead === length ? buf : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+/**
+ * Computes a cheap, zero-write fingerprint of a SQLite database (`.db` + `-wal` + `-shm`)
+ * so read-only query caches can skip reopening SQLite during idle polls while still
+ * invalidating immediately on rollback commits, WAL appends, and post-checkpoint overwrites.
+ *
+ * Returns `''` when the DB is missing/unreadable or a WAL-index commit is mid-flight
+ * (`WalIndexHdr` copy 1 !== copy 2), instructing callers to bypass cache and read fresh.
+ */
+export function readSqliteFileFingerprint(dbPath) {
+  if (!dbPath || typeof dbPath !== 'string') return '';
+  let dbSt;
+  try {
+    dbSt = statSync(dbPath);
+    if (!dbSt.isFile()) return '';
+  } catch {
+    return '';
+  }
+
+  let dbChg = '';
+  if (dbSt.size >= 28) {
+    const chgBuf = readFileSliceSync(dbPath, 24, 4);
+    if (!chgBuf) return '';
+    dbChg = String(chgBuf.readUInt32BE(0));
+  }
+
+  let walSig = 'none';
+  const walPath = `${dbPath}-wal`;
+  try {
+    const walSt = statSync(walPath);
+    if (walSt.isFile()) {
+      let walSalt = '';
+      if (walSt.size >= 24) {
+        const saltBuf = readFileSliceSync(walPath, 16, 8);
+        if (!saltBuf) return '';
+        walSalt = saltBuf.toString('hex');
+      }
+      walSig = `${walSt.size}:${walSt.mtimeMs}:${walSalt}`;
+    }
+  } catch {
+    // No WAL sidecar (rollback journal mode or checkpointed & closed)
+  }
+
+  let shmSig = 'none';
+  const shmPath = `${dbPath}-shm`;
+  try {
+    const shmSt = statSync(shmPath);
+    if (shmSt.isFile() && shmSt.size >= 72) {
+      const shmBuf = readFileSliceSync(shmPath, 0, 72);
+      if (!shmBuf) return '';
+      const iChange1 = shmBuf.readUInt32LE(8);
+      const mxFrame1 = shmBuf.readUInt32LE(16);
+      const iChange2 = shmBuf.readUInt32LE(56);
+      const mxFrame2 = shmBuf.readUInt32LE(64);
+      if (iChange1 !== iChange2 || mxFrame1 !== mxFrame2) return '';
+      shmSig = `${iChange1}:${mxFrame1}`;
+    }
+  } catch {
+    // No SHM sidecar
+  }
+
+  return `${dbSt.size}:${dbSt.mtimeMs}:${dbSt.ctimeMs}:${dbChg}|${walSig}|${shmSig}`;
 }

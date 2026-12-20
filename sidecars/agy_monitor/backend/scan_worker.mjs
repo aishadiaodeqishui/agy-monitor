@@ -565,7 +565,7 @@ export function readConvDbStepTelemetry(convDbPath, stepIndices) {
   try {
     convDb = new DatabaseSync(convDbPath, { readOnly: true, timeout: 1000 });
     try {
-      convDb.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = FILE;');
+      convDb.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = MEMORY;');
     } catch {
       // Ignore pragma restriction on read-only DB
     }
@@ -782,7 +782,7 @@ export function readConvDbDirectSteps(convDbPath, convId, { minStepIdx = -1, fal
   try {
     convDb = new DatabaseSync(convDbPath, { readOnly: true, timeout: 1000 });
     try {
-      convDb.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = FILE;');
+      convDb.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = MEMORY;');
     } catch {
       // Ignore pragma restriction on read-only DB
     }
@@ -1097,7 +1097,7 @@ export function ensureCacheSchema(db) {
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 3000;
     PRAGMA cache_size = -2000;
-    PRAGMA temp_store = FILE;
+    PRAGMA temp_store = MEMORY;
 
     CREATE TABLE IF NOT EXISTS session_watermarks (
       conv_id TEXT PRIMARY KEY,

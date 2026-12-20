@@ -188,6 +188,7 @@ export function isConversationStillHaltedAtError(conversationsDir, convId, stepI
   let db = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true, timeout: 500 });
+    try { db.exec('PRAGMA temp_store = MEMORY;'); } catch {}
     const row = db
       .prepare(
         `SELECT idx, step_type

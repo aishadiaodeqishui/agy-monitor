@@ -13,6 +13,15 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.4",
+    date: "2026-12-20",
+    title: "彻底根治轮询导致的 SSD 临时排序文件高频写入（Issue #21）& GitHub 更新检查免 API 限流兜底（PR #20）",
+    items: [
+      "【根治轮询高频写入 C 盘与空转全表扫库（修复 Issue #21 · 感谢 @CICIlio99）】将后端全部 SQLite 连接统一切换为 `PRAGMA temp_store = MEMORY`，彻底消除每 1.2~2.5s 轮询对 `step_ledger` 做 `GROUP BY` 向系统临时目录落盘排序文件的问题；新增 `.db / -wal / -shm` 零写入文件指纹与 `scanEtag` 双层内存缓存（覆盖 `telemetry.mjs` 与 `sessions.mjs`，内存回收联动释放），空转轮询实现 0 SQLite 重开、0 磁盘写入，并将 `/api/snapshot` 中 `listKnownModels` 延后至 `etag` 未变更短路之后。",
+      "【GitHub 更新检查 403/429 限流免 API 自动降级（PR #20 by @simple-calcate + 解析加固）】当 `api.github.com` 触发匿名速率限制时，自动回退至 `releases/latest` 302 跳转、`raw.githubusercontent.com/.../plugin.json` 与 `releases.atom` 公开源，确保一键升级与更新公告持续可用；同步加固 Atom 双重实体解码、HTML 标签边界正则、越界数字实体校验与 `302` 响应体流释放。",
+    ],
+  },
+  {
     version: "1.6.3",
     date: "2026-12-17",
     title: "主窗口官方 15 语种免解包无损热切（旧版自动兼容降级）& 正式移除免 TUN 代理",

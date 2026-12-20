@@ -263,7 +263,11 @@ npm run pack
 ---
 
 <details>
-<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.3）</strong></summary>
+<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.4）</strong></summary>
+
+### `v1.6.4`（2026-12-20）— 彻底根治轮询导致的 SSD 临时排序文件高频写入（Issue #21）& GitHub 更新检查免 API 限流兜底（PR #20）
+- **根治 SQLite 轮询引发的 SSD 临时排序文件高频写入与空转全表扫描（修复 Issue #21 · 感谢 @CICIlio99 反馈）**：将全后端所有 SQLite 连接（`telemetry.mjs`、`sessions.mjs`、`scan_worker.mjs`、`alert_notifier.mjs`、`accounts.mjs`、`gemini_net_optimizer.mjs`、`quota_auto_resume.mjs`、`session_handoff.mjs`）统一切换至 `PRAGMA temp_store = MEMORY`，彻底消除 `step_ledger` `GROUP BY` 每次轮询向 C 盘临时目录落盘数 MB~十余 MB `etilqs_*` 排序文件的问题；同时新增 `.db / -wal / -shm` 零写入文件指纹与 `scanEtag` 双层有界内存缓存，空转轮询实现 0 SQLite 重开、0 磁盘写入与近零读取，并将 `/api/snapshot` 中 `listKnownModels` 延后至 `etag` 短路之后。
+- **GitHub API 限流（HTTP 403/429）免 API 自动降级兜底与 Atom 解析加固（感谢 @simple-calcate 提交 PR #20）**：当 `api.github.com` 触发匿名频率限制时，更新检查与版本列表自动降级至 `github.com/.../releases/latest` 302 重定向、`raw.githubusercontent.com/.../plugin.json` 与 `releases.atom` 公开源，无感保持「检查更新 / 一键升级 / 历史版本公告」可用；同步加固 Atom 富文本双重实体解码、严格 HTML 标签边界匹配、越界数字实体防护与 `302` 响应流显式释放。
 
 ### `v1.6.3`（2026-12-17）— 主窗口官方 15 语种无损热切（免解包自动降级）& 正式退役免 TUN 代理
 - **主窗口语言升级为「客户端自带官方多语言包」免解包安全加载（原生 HUD `v2.7.0`）**：不再依赖暴力 DOM 替换，也无需像外部脚本一样解包 `app.asar` 成 `resources/app`、抽取 10MB 静态资源到磁盘或魔改 15MB 压缩 `main.js`；直接通过 Electron `session.defaultSession.webRequest.onBeforeRequest` 仅针对本地 Hub 窗口将 `/i18n/*.json` 定向切换至客户端自带的 `/i18n/<locale>.json`，并同步 `document.documentElement.lang` 与 `chrome.i18n.getUILanguage()`，跨平台支持 Windows / macOS / Linux 且切换语言免重启热刷新生效。

@@ -1,7 +1,26 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { readSqliteFileFingerprint } from './paths.mjs';
 
 const ONE_DAY_MS = 24 * 3600 * 1000;
+const MAX_SESSIONS_CACHE_ENTRIES = 8;
+
+const sessionsDbCache = new Map();
+const sessionsCacheStats = {
+  hits: 0,
+  misses: 0,
+  dbOpens: 0,
+  extraFavLookups: 0,
+};
+
+export function clearSessionsTransientCaches() {
+  sessionsDbCache.clear();
+}
+
+export function getSessionsCacheStats() {
+  return { ...sessionsCacheStats };
+}
 
 function sleepSync(ms) {
   const end = Date.now() + ms;
@@ -74,7 +93,14 @@ function openSummariesReadOnly(summariesDbPath) {
   if (!summariesDbPath || !fs.existsSync(summariesDbPath)) return null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      return new DatabaseSync(summariesDbPath, { readOnly: true, timeout: 1500 });
+      const db = new DatabaseSync(summariesDbPath, { readOnly: true, timeout: 1500 });
+      sessionsCacheStats.dbOpens += 1;
+      try {
+        db.exec('PRAGMA cache_size = -1000; PRAGMA temp_store = MEMORY;');
+      } catch {
+        // Ignore pragma restriction on read-only DB
+      }
+      return db;
     } catch (err) {
       if (err && String(err.message || '').includes('SQLITE_BUSY') && attempt < 2) {
         sleepSync(40 * (attempt + 1));
@@ -86,7 +112,7 @@ function openSummariesReadOnly(summariesDbPath) {
   return null;
 }
 
-function mapRow(row, favoriteSet, nowMs) {
+function mapBaseRow(row) {
   const modifiedMs = parseTimestampMs(row.last_modified_time);
   const title =
     typeof row.title === 'string' && row.title.trim()
@@ -109,9 +135,25 @@ function mapRow(row, favoriteSet, nowMs) {
     status,
     stepCount: Number(row.step_count || 0),
     modifiedMs,
-    agoText: formatAgoText(modifiedMs, nowMs),
-    isFavorite: favoriteSet.has(row.conversation_id),
   };
+}
+
+function setBoundedSessionsCache(key, entry) {
+  if (sessionsDbCache.has(key)) {
+    sessionsDbCache.delete(key);
+  } else if (sessionsDbCache.size >= MAX_SESSIONS_CACHE_ENTRIES) {
+    const oldest = sessionsDbCache.keys().next().value;
+    if (oldest !== undefined) sessionsDbCache.delete(oldest);
+  }
+  sessionsDbCache.set(key, entry);
+}
+
+function cloneSubStatusById(subStatusById) {
+  const out = {};
+  for (const [id, rec] of Object.entries(subStatusById || {})) {
+    out[id] = { ...rec };
+  }
+  return out;
 }
 
 async function saveSessionsMetaCompat(storage, nextMeta) {
@@ -163,238 +205,300 @@ export async function querySessionsHub(summariesDbPath, storage, telemetryMeta =
     projectLastActive: {},
   });
 
-  const db = openSummariesReadOnly(summariesDbPath);
-  if (!db) {
+  const resolvedDbPath = summariesDbPath ? path.resolve(summariesDbPath) : '';
+  const fileFp = resolvedDbPath ? readSqliteFileFingerprint(resolvedDbPath) : '';
+  if (!fileFp && (!resolvedDbPath || !fs.existsSync(resolvedDbPath))) {
+    if (resolvedDbPath) sessionsDbCache.delete(resolvedDbPath);
     return fallbackResult();
   }
 
-  try {
-    const rawRows = db
-      .prepare(
-        `SELECT conversation_id, title, preview, step_count, last_modified_time,
-                workspace_uris, status, not_fully_idle
-         FROM conversation_summaries
-         WHERE COALESCE(parent_conversation_id, '') = ''
-           AND COALESCE(killed, 0) = 0
-         ORDER BY last_modified_time DESC
-         LIMIT 200`
-      )
-      .all();
-
-    const subStatusById = {};
-    try {
-      const childRows = db
-        .prepare(
-          `SELECT conversation_id, parent_conversation_id, status, not_fully_idle,
-                  killed, step_count, last_modified_time
-           FROM conversation_summaries
-           WHERE COALESCE(parent_conversation_id, '') != ''
-              OR COALESCE(nesting_depth, 0) > 0
-           ORDER BY last_modified_time DESC
-           LIMIT 400`
-        )
-        .all();
-      for (const r of childRows) {
-        const cid = typeof r?.conversation_id === 'string' ? r.conversation_id.trim() : '';
-        if (!cid) continue;
-        subStatusById[cid] = {
-          parentId: typeof r.parent_conversation_id === 'string' ? r.parent_conversation_id.trim() : '',
-          status: typeof r.status === 'string' ? r.status : '',
-          notFullyIdle: Number(r.not_fully_idle || 0) === 1,
-          killed: Number(r.killed || 0) === 1,
-          stepCount: Number(r.step_count || 0),
-          modifiedMs: parseTimestampMs(r.last_modified_time),
-        };
-      }
-    } catch {
-      // Optional child-row index on older/minimal test schemas lacking nesting_depth
-    }
-
-    const mapped = rawRows
-      .map((r) => mapRow(r, favoriteSet, nowMs))
-      .sort((a, b) => (b.modifiedMs || 0) - (a.modifiedMs || 0));
-    const byId = new Map(mapped.map((m) => [m.id, m]));
-
-    const active = mapped
-      .filter((m) => m.status === 'running')
-      .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
-        id,
-        title,
-        workspace,
-        status,
-        modifiedMs,
-        agoText,
-        isFavorite,
-      }));
-
-    const waiting = mapped
-      .filter((m) => m.status === 'waiting')
-      .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
-        id,
-        title,
-        workspace,
-        status,
-        modifiedMs,
-        agoText,
-        isFavorite,
-      }));
-
-    const unread = mapped
-      .filter((m) => {
-        if (m.status === 'running' || m.status === 'waiting' || m.stepCount <= 0) return false;
-        const seenMs = lastSeenByConv[m.id];
-        if (typeof seenMs === 'number' && seenMs > 0) {
-          return m.modifiedMs > seenMs;
-        }
-        if (initializedAtMs > 0) {
-          return m.modifiedMs > initializedAtMs;
-        }
-        return m.modifiedMs >= nowMs - ONE_DAY_MS;
-      })
-      .slice(0, 12)
-      .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
-        id,
-        title,
-        workspace,
-        status,
-        modifiedMs,
-        agoText,
-        isFavorite,
-      }));
-
-    const recent = mapped
-      .slice(0, 12)
-      .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
-        id,
-        title,
-        workspace,
-        status,
-        modifiedMs,
-        agoText,
-        isFavorite,
-      }));
-
-    const favorites = [];
-    for (const favId of favoriteIds) {
-      let item = byId.get(favId);
-      if (!item) {
-        const extra = db
-          .prepare(
+  let dbSnapshot = resolvedDbPath && fileFp ? sessionsDbCache.get(resolvedDbPath) : null;
+  if (dbSnapshot && dbSnapshot.fingerprint === fileFp) {
+    sessionsCacheStats.hits += 1;
+    const missingFavIds = favoriteIds.filter(
+      (id) => !dbSnapshot.byId.has(id) && !dbSnapshot.extraFavById.has(id),
+    );
+    if (missingFavIds.length > 0) {
+      const db = openSummariesReadOnly(summariesDbPath);
+      if (db) {
+        try {
+          sessionsCacheStats.extraFavLookups += missingFavIds.length;
+          const favStmt = db.prepare(
             `SELECT conversation_id, title, preview, step_count, last_modified_time,
                     workspace_uris, status, not_fully_idle
              FROM conversation_summaries
-             WHERE conversation_id = ?`
-          )
-          .get(favId);
-        if (extra) {
-          item = mapRow(extra, favoriteSet, nowMs);
+             WHERE conversation_id = ?`,
+          );
+          for (const favId of missingFavIds) {
+            const extra = favStmt.get(favId);
+            dbSnapshot.extraFavById.set(favId, extra ? mapBaseRow(extra) : null);
+          }
+        } catch {
+          // Non-fatal fallback on extra favorite lookup
+        } finally {
+          try {
+            db.close();
+          } catch {
+            // Ignore close error
+          }
         }
-      }
-      if (item) {
-        const shortFallback = favId.slice(0, 8);
-        const resolvedTitle =
-          item.title && item.title !== shortFallback
-            ? item.title
-            : resolveFavoriteFallbackTitle(favId);
-        favorites.push({
-          id: item.id,
-          title: resolvedTitle,
-          workspace: item.workspace,
-          status: item.status,
-          modifiedMs: item.modifiedMs,
-          agoText: item.agoText,
-        });
-      } else {
-        favorites.push({
-          id: favId,
-          title: resolveFavoriteFallbackTitle(favId),
-          workspace: '',
-          modifiedMs: 0,
-        });
       }
     }
+  } else {
+    sessionsCacheStats.misses += 1;
+    const db = openSummariesReadOnly(summariesDbPath);
+    if (!db) {
+      return fallbackResult();
+    }
 
-    const allSelectable = mapped
-      .slice(0, 100)
-      .map(({ id, title, workspace, status, modifiedMs }) => ({
-        id,
-        title,
-        workspace,
-        status,
-        modifiedMs,
-      }));
-
-    // Aggregate latest activity timestamp per workspace label across all top-level conversations
-    // (prefer unarchived conversations so archived chats don't mask a project's true idle age;
-    // fall back to all conversations if every conversation in that project is archived).
-    const projectLastActive = {};
     try {
-      const archivedIds = new Set();
-      try {
-        const archRows = db
-          .prepare(
-            `SELECT conversation_id FROM conversations_fts
-             WHERE archived = 1
-             GROUP BY conversation_id`
-          )
-          .all();
-        for (const ar of archRows) {
-          if (ar?.conversation_id) archivedIds.add(String(ar.conversation_id));
-        }
-      } catch {
-        // Minimal test schemas may not include conversations_fts
-      }
-
-      const projRows = db
+      const rawRows = db
         .prepare(
-          `SELECT conversation_id, workspace_uris, last_modified_time
+          `SELECT conversation_id, title, preview, step_count, last_modified_time,
+                  workspace_uris, status, not_fully_idle
            FROM conversation_summaries
            WHERE COALESCE(parent_conversation_id, '') = ''
              AND COALESCE(killed, 0) = 0
-             AND COALESCE(workspace_uris, '') != ''
            ORDER BY last_modified_time DESC
-           LIMIT 1000`
+           LIMIT 200`
         )
         .all();
 
-      const unarchMax = new Map();
-      const allMax = new Map();
-      for (const pr of projRows) {
-        const wsLabel = extractWorkspaceLabel(pr.workspace_uris);
-        if (!wsLabel) continue;
-        const ts = parseTimestampMs(pr.last_modified_time);
-        if (ts <= 0) continue;
-        if (ts > (allMax.get(wsLabel) || 0)) allMax.set(wsLabel, ts);
-        if (!archivedIds.has(String(pr.conversation_id || '')) && ts > (unarchMax.get(wsLabel) || 0)) {
-          unarchMax.set(wsLabel, ts);
+      const subStatusById = {};
+      try {
+        const childRows = db
+          .prepare(
+            `SELECT conversation_id, parent_conversation_id, status, not_fully_idle,
+                    killed, step_count, last_modified_time
+             FROM conversation_summaries
+             WHERE COALESCE(parent_conversation_id, '') != ''
+                OR COALESCE(nesting_depth, 0) > 0
+             ORDER BY last_modified_time DESC
+             LIMIT 400`
+          )
+          .all();
+        for (const r of childRows) {
+          const cid = typeof r?.conversation_id === 'string' ? r.conversation_id.trim() : '';
+          if (!cid) continue;
+          subStatusById[cid] = {
+            parentId: typeof r.parent_conversation_id === 'string' ? r.parent_conversation_id.trim() : '',
+            status: typeof r.status === 'string' ? r.status : '',
+            notFullyIdle: Number(r.not_fully_idle || 0) === 1,
+            killed: Number(r.killed || 0) === 1,
+            stepCount: Number(r.step_count || 0),
+            modifiedMs: parseTimestampMs(r.last_modified_time),
+          };
+        }
+      } catch {
+        // Optional child-row index on older/minimal test schemas lacking nesting_depth
+      }
+
+      const mappedBase = rawRows
+        .map((r) => mapBaseRow(r))
+        .sort((a, b) => (b.modifiedMs || 0) - (a.modifiedMs || 0));
+      const byId = new Map(mappedBase.map((m) => [m.id, m]));
+
+      const extraFavById = new Map();
+      const missingFavIds = favoriteIds.filter((id) => !byId.has(id));
+      if (missingFavIds.length > 0) {
+        const favStmt = db.prepare(
+          `SELECT conversation_id, title, preview, step_count, last_modified_time,
+                  workspace_uris, status, not_fully_idle
+           FROM conversation_summaries
+           WHERE conversation_id = ?`,
+        );
+        for (const favId of missingFavIds) {
+          const extra = favStmt.get(favId);
+          extraFavById.set(favId, extra ? mapBaseRow(extra) : null);
         }
       }
-      for (const [wsLabel, fallbackTs] of allMax.entries()) {
-        projectLastActive[wsLabel] = unarchMax.get(wsLabel) || fallbackTs;
+
+      // Aggregate latest activity timestamp per workspace label across all top-level conversations
+      // (prefer unarchived conversations so archived chats don't mask a project's true idle age;
+      // fall back to all conversations if every conversation in that project is archived).
+      const projectLastActive = {};
+      try {
+        const archivedIds = new Set();
+        try {
+          const archRows = db
+            .prepare(
+              `SELECT conversation_id FROM conversations_fts
+               WHERE archived = 1
+               GROUP BY conversation_id`
+            )
+            .all();
+          for (const ar of archRows) {
+            if (ar?.conversation_id) archivedIds.add(String(ar.conversation_id));
+          }
+        } catch {
+          // Minimal test schemas may not include conversations_fts
+        }
+
+        const projRows = db
+          .prepare(
+            `SELECT conversation_id, workspace_uris, last_modified_time
+             FROM conversation_summaries
+             WHERE COALESCE(parent_conversation_id, '') = ''
+               AND COALESCE(killed, 0) = 0
+               AND COALESCE(workspace_uris, '') != ''
+             ORDER BY last_modified_time DESC
+             LIMIT 1000`
+          )
+          .all();
+
+        const unarchMax = new Map();
+        const allMax = new Map();
+        for (const pr of projRows) {
+          const wsLabel = extractWorkspaceLabel(pr.workspace_uris);
+          if (!wsLabel) continue;
+          const ts = parseTimestampMs(pr.last_modified_time);
+          if (ts <= 0) continue;
+          if (ts > (allMax.get(wsLabel) || 0)) allMax.set(wsLabel, ts);
+          if (!archivedIds.has(String(pr.conversation_id || '')) && ts > (unarchMax.get(wsLabel) || 0)) {
+            unarchMax.set(wsLabel, ts);
+          }
+        }
+        for (const [wsLabel, fallbackTs] of allMax.entries()) {
+          projectLastActive[wsLabel] = unarchMax.get(wsLabel) || fallbackTs;
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+
+      dbSnapshot = {
+        fingerprint: fileFp,
+        mappedBase,
+        byId,
+        subStatusById,
+        projectLastActive,
+        extraFavById,
+      };
+      if (resolvedDbPath && fileFp) {
+        setBoundedSessionsCache(resolvedDbPath, dbSnapshot);
       }
     } catch {
-      // Non-fatal fallback
-    }
-
-    return {
-      active,
-      waiting,
-      unread,
-      recent,
-      favorites,
-      allSelectable,
-      subStatusById,
-      projectLastActive,
-    };
-  } catch {
-    return fallbackResult();
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // Ignore close error
+      return fallbackResult();
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // Ignore close error
+      }
     }
   }
+
+  const mapped = dbSnapshot.mappedBase.map((base) => ({
+    ...base,
+    agoText: formatAgoText(base.modifiedMs, nowMs),
+    isFavorite: favoriteSet.has(base.id),
+  }));
+
+  const active = mapped
+    .filter((m) => m.status === 'running')
+    .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
+      id,
+      title,
+      workspace,
+      status,
+      modifiedMs,
+      agoText,
+      isFavorite,
+    }));
+
+  const waiting = mapped
+    .filter((m) => m.status === 'waiting')
+    .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
+      id,
+      title,
+      workspace,
+      status,
+      modifiedMs,
+      agoText,
+      isFavorite,
+    }));
+
+  const unread = mapped
+    .filter((m) => {
+      if (m.status === 'running' || m.status === 'waiting' || m.stepCount <= 0) return false;
+      const seenMs = lastSeenByConv[m.id];
+      if (typeof seenMs === 'number' && seenMs > 0) {
+        return m.modifiedMs > seenMs;
+      }
+      if (initializedAtMs > 0) {
+        return m.modifiedMs > initializedAtMs;
+      }
+      return m.modifiedMs >= nowMs - ONE_DAY_MS;
+    })
+    .slice(0, 12)
+    .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
+      id,
+      title,
+      workspace,
+      status,
+      modifiedMs,
+      agoText,
+      isFavorite,
+    }));
+
+  const recent = mapped
+    .slice(0, 12)
+    .map(({ id, title, workspace, status, modifiedMs, agoText, isFavorite }) => ({
+      id,
+      title,
+      workspace,
+      status,
+      modifiedMs,
+      agoText,
+      isFavorite,
+    }));
+
+  const favorites = [];
+  for (const favId of favoriteIds) {
+    const baseItem = dbSnapshot.byId.get(favId) || dbSnapshot.extraFavById.get(favId) || null;
+    if (baseItem) {
+      const shortFallback = favId.slice(0, 8);
+      const resolvedTitle =
+        baseItem.title && baseItem.title !== shortFallback
+          ? baseItem.title
+          : resolveFavoriteFallbackTitle(favId);
+      favorites.push({
+        id: baseItem.id,
+        title: resolvedTitle,
+        workspace: baseItem.workspace,
+        status: baseItem.status,
+        modifiedMs: baseItem.modifiedMs,
+        agoText: formatAgoText(baseItem.modifiedMs, nowMs),
+      });
+    } else {
+      favorites.push({
+        id: favId,
+        title: resolveFavoriteFallbackTitle(favId),
+        workspace: '',
+        modifiedMs: 0,
+      });
+    }
+  }
+
+  const allSelectable = mapped
+    .slice(0, 100)
+    .map(({ id, title, workspace, status, modifiedMs }) => ({
+      id,
+      title,
+      workspace,
+      status,
+      modifiedMs,
+    }));
+
+  return {
+    active,
+    waiting,
+    unread,
+    recent,
+    favorites,
+    allSelectable,
+    subStatusById: cloneSubStatusById(dbSnapshot.subStatusById),
+    projectLastActive: { ...dbSnapshot.projectLastActive },
+  };
 }
 
 export async function markRead(storage, { conversationId, modifiedMs } = {}) {

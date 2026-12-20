@@ -3343,6 +3343,7 @@ export async function detectRecentQuotaExhaustedError(
     let db = null;
     try {
       db = new DatabaseSync(item.dbPath, { readOnly: true, timeout: 500 });
+      try { db.exec('PRAGMA temp_store = MEMORY;'); } catch {}
       const hasSteps = db
         .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'`)
         .get();
@@ -3401,6 +3402,7 @@ export async function detectRecentQuotaExhaustedError(
     let sumDb = null;
     try {
       sumDb = new DatabaseSync(summariesDbPath, { readOnly: true, timeout: 500 });
+      try { sumDb.exec('PRAGMA temp_store = MEMORY;'); } catch {}
       const cols = new Set(
         sumDb
           .prepare(`PRAGMA table_info(conversation_summaries)`)

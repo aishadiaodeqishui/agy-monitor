@@ -1287,6 +1287,7 @@ export function readHistoricalTtftBreakdown(cacheDbPath, { limit = 20 } = {}) {
   let db = null;
   try {
     db = new DatabaseSync(cacheDbPath, { readOnly: true, timeout: 1000 });
+    try { db.exec('PRAGMA temp_store = MEMORY;'); } catch {}
     const rows = db
       .prepare(
         `SELECT ttft_ms FROM step_ledger

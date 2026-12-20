@@ -129,7 +129,7 @@ import {
 } from './backend/mastery_summarizer.mjs';
 import { atomicWriteJson, isSameEntrypoint, resolvePaths } from './backend/paths.mjs';
 import { BUILTIN_PRESETS, estimateTokens } from './backend/presets_builtin.mjs';
-import { markRead, querySessionsHub, setFavorites } from './backend/sessions.mjs';
+import { clearSessionsTransientCaches, markRead, querySessionsHub, setFavorites } from './backend/sessions.mjs';
 import {
   ANTI_BAN_LEVELS,
   BUILTIN_WALLPAPERS,
@@ -1222,6 +1222,7 @@ function createInternalShrinkHandler({
 } = {}) {
   return async () => {
     clearTelemetryTransientCaches();
+    clearSessionsTransientCaches();
     try {
       hudInjectorModule?.clearHudInjectorCaches?.();
     } catch {
@@ -1685,12 +1686,6 @@ export function createMonitorHandlers({
       });
     }
 
-    const observedModels =
-      Array.isArray(telemetry.availableModelsFromLogs) && telemetry.availableModelsFromLogs.length > 0
-        ? telemetry.availableModelsFromLogs
-        : telemetry.tokenUsage?.models || [];
-    const availableModels = await listKnownModels(resolvedPaths, observedModels);
-
     const activeAlerts = resolvedAlertNotifier.getActiveAlerts();
     const alertSig = activeAlerts.map((a) => a.id).join(',');
     const etag = buildCombinedEtag(
@@ -1716,6 +1711,12 @@ export function createMonitorHandlers({
     if (data.etag && String(data.etag) === etag) {
       return { unchanged: true, etag, configStamp };
     }
+
+    const observedModels =
+      Array.isArray(telemetry.availableModelsFromLogs) && telemetry.availableModelsFromLogs.length > 0
+        ? telemetry.availableModelsFromLogs
+        : telemetry.tokenUsage?.models || [];
+    const availableModels = await listKnownModels(resolvedPaths, observedModels);
 
     const snapPrefs = await store.getPrefs().catch(() => null);
     const quotaQueryEnabled = snapPrefs ? snapPrefs.quotaQueryEnabled !== false : await isQuotaEnabledFn();

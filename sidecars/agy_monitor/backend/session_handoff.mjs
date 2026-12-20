@@ -990,6 +990,7 @@ function readTitleMapFromSummariesDb(summariesDbPath) {
   let db = null;
   try {
     db = new DatabaseSync(summariesDbPath, { readOnly: true, timeout: 400 });
+    try { db.exec('PRAGMA temp_store = MEMORY;'); } catch {}
     const hasTable = db
       .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'`)
       .get();
