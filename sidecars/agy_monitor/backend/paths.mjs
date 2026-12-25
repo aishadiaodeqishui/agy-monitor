@@ -187,6 +187,16 @@ export function resolvePaths(overrides = {}) {
     ...(overrides.appDataDir && overrides.allowLiveCdp !== true
       ? { disableLiveCdp: true }
       : {}),
+    antigravityAppStorageFile:
+      typeof overrides.antigravityAppStorageFile === 'string'
+        ? overrides.antigravityAppStorageFile.trim()
+        : overrides.appDataDir
+          ? ''
+          : process.platform === 'win32'
+            ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Antigravity', 'app_storage.json')
+            : process.platform === 'darwin'
+              ? path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity', 'app_storage.json')
+              : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'Antigravity', 'app_storage.json'),
     lsLogPath:
       typeof overrides.lsLogPath === 'string'
         ? overrides.lsLogPath.trim()

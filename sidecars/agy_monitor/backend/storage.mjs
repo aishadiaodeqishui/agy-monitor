@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteBuffer, atomicWriteJson } from './paths.mjs';
 import { DEFAULT_BOOST_CONFIG, normalizeBoostConfig } from './boost_tools.mjs';
-import { VALID_HOST_LANGUAGES, isValidHostLocaleCode } from './host_i18n.mjs';
 import { DEFAULT_GEMINI_NET_CONFIG, normalizeGeminiNetConfig } from './gemini_net_optimizer.mjs';
 import { DEFAULT_HOST_MEMORY_SLIM, normalizeHostMemorySlim } from './memory_manager.mjs';
 import {
@@ -19,7 +18,7 @@ import { DEFAULT_NOTIFY_CONFIG, normalizeNotifyConfig } from './alert_notifier.m
 import { getPlatformCapabilities } from './platform_caps.mjs';
 
 export const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-export const VALID_LANGUAGES = VALID_HOST_LANGUAGES;
+export const VALID_LANGUAGES = new Set(['zh-CN', 'en']);
 export const VALID_WP_FITS = new Set(['cover', 'contain']);
 export const VALID_UI_STYLES = new Set(['minimal', 'classic']);
 export const VALID_COMPOSER_STYLES = BUILTIN_COMPOSER_STYLE_SET;
@@ -222,7 +221,6 @@ function normalizeAntiBanProfile(raw) {
   if (typeof raw.backdropEnabled === 'boolean') out.backdropEnabled = raw.backdropEnabled;
   if (typeof raw.hudEnabled === 'boolean') out.hudEnabled = raw.hudEnabled;
   if (typeof raw.quotaQueryEnabled === 'boolean') out.quotaQueryEnabled = raw.quotaQueryEnabled;
-  if (isValidHostLocaleCode(raw.language)) out.language = raw.language.trim();
   if (typeof raw.accountsAutoSwitchEnabled === 'boolean') {
     out.accountsAutoSwitchEnabled = raw.accountsAutoSwitchEnabled;
   }
@@ -667,7 +665,7 @@ export function createStorage(paths) {
 
     return {
       version: 1,
-      language: isValidHostLocaleCode(raw.language) ? raw.language.trim() : base.language,
+      language: raw.language === 'en' ? 'en' : base.language,
       windowCap,
       contextWindowCap: windowCap,
       defaultModel,

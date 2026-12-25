@@ -148,7 +148,6 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     // Every risky route must be hard-blocked with HTTP 403 & blockedByAntiBan: true
     const blockedCalls = [
       ['POST /api/preferences/quota-query', { enabled: true }],
-      ['POST /api/language', { language: 'zh-CN' }],
       ['POST /api/hud/native/action', { action: 'install' }],
       ['POST /api/theme/backdrop/action', { action: 'inject_sync', hostThemeMode: 'inject' }],
       ['POST /api/theme/backdrop/action', { action: 'cdp_sync', hostThemeMode: 'cdp' }],
@@ -202,8 +201,8 @@ test('anti-ban mode: toggles safely, migrates to zero-invasive modes, restores s
     const disableRes = await postAntiBan({ enabled: false });
     assert.equal(disableRes.ok, true);
     assert.equal(disableRes.antiBanMode, false);
-    const unlockedLangRes = await routes.get('POST /api/language')({ language: 'en' });
-    assert.equal(unlockedLangRes.ok, true);
+    const unlockedQuotaRes = await routes.get('POST /api/preferences/quota-query')({ enabled: true });
+    assert.equal(unlockedQuotaRes.ok, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -403,8 +402,6 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
     assert.equal(accCaptureHigh?.status, 403);
     assert.equal(parseBody(accCaptureHigh)?.antiBanLevel, 'high');
 
-    const langHigh = await routes.get('POST /api/language')({ language: 'zh-CN' });
-    assert.equal(langHigh.ok, true);
     const quotaHigh = await routes.get('POST /api/preferences/quota-query')({ enabled: true });
     assert.equal(quotaHigh.ok, true);
 
@@ -420,7 +417,6 @@ test('anti-ban mode: selectable risk levels (off / high / medium / strict) enfor
     assert.equal(medRes.quotaCompliance.passiveOnly, false);
     assert.equal((await inspectNativeHudState(paths)).state, 'stock');
 
-    assert.equal((await routes.get('POST /api/language')({ language: 'zh-CN' }))?.status, 403);
     assert.equal((await routes.get('POST /api/hud/native/action')({ action: 'install' }))?.status, 403);
     assert.equal((await routes.get('POST /api/accounts/switch')({ accountId: 'acc_1' }))?.status, 403);
     // Active local quota RPC remains enabled in "medium"!
@@ -825,15 +821,13 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     await routes.get('POST /api/theme/backdrop/action')({ action: 'inject_sync', hostThemeMode: 'inject' });
     await routes.get('POST /api/hud/native/action')({ action: 'install' });
     await storage.saveThemes({ hudAutoReinject: true, backdropEnabled: true, hudEnabled: true });
-    await routes.get('POST /api/language')({ language: 'zh-CN' });
     accountAutoSwitch = true;
 
-    // 2. Switch to "high" and configure distinct settings (e.g. CDP theme, English UI)
+    // 2. Switch to "high" and configure distinct settings (e.g. CDP theme)
     const toHigh = await postAntiBan({ level: 'high' });
     assert.equal(toHigh.ok, true);
     assert.equal(accountAutoSwitch, false, 'high tier must disable account auto-switch');
     await storage.saveThemes({ hostThemeMode: 'cdp', hudInjectionMode: 'cdp', hudAutoReinject: false });
-    await routes.get('POST /api/language')({ language: 'en' });
 
     // 3. Switch to "medium" -> forces backdrop/uia & restores stock app.asar; customize backdropEnabled=false in medium
     const toMed = await postAntiBan({ level: 'medium' });
@@ -849,18 +843,17 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     assert.equal(toStrict.ok, true);
     assert.equal(toStrict.quotaCompliance.passiveOnly, true);
 
-    // 5. Switch back to "high" -> MUST restore high's exact settings (cdp + en + quotaQueryEnabled=true)
+    // 5. Switch back to "high" -> MUST restore high's exact settings (cdp + quotaQueryEnabled=true)
     const backHigh = await postAntiBan({ level: 'high' });
     assert.equal(backHigh.ok, true);
     assert.equal(backHigh.restoredProfile, true);
     assert.equal(backHigh.themeState.hostThemeMode, 'cdp');
     assert.equal(backHigh.themeState.hudInjectionMode, 'cdp');
     assert.equal(backHigh.themeState.hudAutoReinject, false);
-    assert.equal(backHigh.language, 'en');
     assert.equal(backHigh.quotaQueryEnabled, true);
     assert.equal(accountAutoSwitch, false);
 
-    // 6. Switch back to "off" -> MUST restore off's exact settings (inject + asar + zh-CN + autoSwitch=true + app.asar reinstalled!)
+    // 6. Switch back to "off" -> MUST restore off's exact settings (inject + asar + autoSwitch=true + app.asar reinstalled!)
     const backOff = await postAntiBan({ level: 'off' });
     assert.equal(backOff.ok, true);
     assert.equal(backOff.restoredProfile, true);
@@ -868,7 +861,6 @@ test('anti-ban mode: remembers and restores per-level user settings cleanly when
     assert.equal(backOff.themeState.hudInjectionMode, 'asar');
     assert.equal(backOff.themeState.hudAutoReinject, true);
     assert.equal(backOff.themeState.backdropEnabled, true);
-    assert.equal(backOff.language, 'zh-CN');
     assert.equal(backOff.quotaQueryEnabled, true);
     assert.equal(accountAutoSwitch, true);
     assert.equal((await inspectNativeHudState(paths)).state, 'installed');

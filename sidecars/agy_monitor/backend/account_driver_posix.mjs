@@ -26,10 +26,35 @@ const __dirname = path.dirname(__filename);
 
 export const ACTIVE_KEYRING_SERVICE = 'gemini';
 export const ACTIVE_KEYRING_ACCOUNT = 'antigravity';
+export const UNIFIED_KEYRING_ACCOUNT = 'antigravity-unified';
+export const UNIFIED_SESSION_FLAG_FILE = 'antigravity-unified-session';
+export const DESKTOP_FALLBACK_FILE = 'jetski-standalone-oauth-token';
+export const DESKTOP_UNIFIED_FALLBACK_FILE = 'jetski-standalone-oauth-token-unified';
+export const CLI_SESSION_FILE = 'antigravity-oauth-token';
+export const CLI_UNIFIED_SESSION_FILE = 'antigravity-oauth-token-unified';
 export const VAULT_MASTER_SERVICE = 'agy-monitor-vault-key';
 export const VAULT_MASTER_ACCOUNT = 'master';
 export const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:';
 export const AES_GCM_ENVELOPE_PREFIX = 'v1:aes256gcm:';
+
+export function detectUnifiedCredentialSlot(credJson, { credTarget = '', credUserName = '', unified = null } = {}) {
+  if (typeof unified === 'boolean') return unified;
+  const targetStr = String(credTarget || '').trim().toLowerCase();
+  const userStr = String(credUserName || '').trim().toLowerCase();
+  if (targetStr.includes('antigravity-unified') || userStr === UNIFIED_KEYRING_ACCOUNT) {
+    return true;
+  }
+  const clean = unwrapGoKeyringPayload(String(credJson || '').trim());
+  if (clean && clean.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(clean);
+      if (parsed && typeof parsed === 'object' && parsed.unified === true) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
 
 const SAFE_EMAIL_RE = /^[^\s@"'`\\;|$<>]{1,120}@[^\s@"'`\\;|$<>]{1,120}\.[^\s@"'`\\;|$<>]{1,63}$/;
 const BASE64_BODY_RE = /^[A-Za-z0-9+/=]+$/;
@@ -609,9 +634,74 @@ export function createPosixAccountDriver(
   const keychain = createPosixKeychainClient({ platform, env, runSpawn });
   const roamingDir = resolveAntigravityUserDataDir({ platform, env, home });
   const geminiDir = path.join(home, '.gemini');
-  const fallbackTokenPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
-  const cliTokenPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  const unifiedFlagPath = path.join(geminiDir, UNIFIED_SESSION_FLAG_FILE);
+  const fallbackTokenPath = path.join(geminiDir, DESKTOP_FALLBACK_FILE);
+  const unifiedFallbackTokenPath = path.join(geminiDir, DESKTOP_UNIFIED_FALLBACK_FILE);
+  const cliDirPath = path.join(geminiDir, 'antigravity-cli');
+  const cliTokenPath = path.join(cliDirPath, CLI_SESSION_FILE);
+  const unifiedCliTokenPath = path.join(cliDirPath, CLI_UNIFIED_SESSION_FILE);
   const workerPath = path.resolve(__dirname, '..', 'accounts', 'switch_worker.mjs');
+
+  const syncUnifiedFlagFile = async (present) => {
+    if (present) {
+      await fsp.mkdir(geminiDir, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(unifiedFlagPath)) {
+        await atomicWriteText(unifiedFlagPath, '', { mode: 0o600 });
+      }
+    } else {
+      await fsp.rm(unifiedFlagPath, { force: true }).catch(() => {});
+    }
+  };
+
+  const readSlot = async (isUnified) => {
+    const slotAccount = isUnified ? UNIFIED_KEYRING_ACCOUNT : ACTIVE_KEYRING_ACCOUNT;
+    const slotTarget = `${ACTIVE_KEYRING_SERVICE}:${slotAccount}`;
+    const slotFallbackPath = isUnified ? unifiedFallbackTokenPath : fallbackTokenPath;
+    const slotCliPath = isUnified ? unifiedCliTokenPath : cliTokenPath;
+    if (keychain.probe().supported) {
+      const fromKeyring = keychain.readSecret(ACTIVE_KEYRING_SERVICE, slotAccount);
+      if (fromKeyring && fromKeyring.trim()) {
+        const unwrapped = unwrapGoKeyringPayload(fromKeyring);
+        return {
+          found: true,
+          source: keychain.backend,
+          slot: isUnified ? 'unified' : 'legacy',
+          unified: isUnified,
+          credTarget: slotTarget,
+          credUserName: slotAccount,
+          credPersist: 2,
+          credJson: unwrapped,
+          roamingDir,
+        };
+      }
+    }
+    for (const [candidatePath, sourceTag] of [
+      [slotFallbackPath, isUnified ? 'desktop_fallback_unified' : 'desktop_fallback'],
+      [slotCliPath, isUnified ? 'cli_token_file_unified' : 'cli_token_file'],
+    ]) {
+      try {
+        if (fs.existsSync(candidatePath)) {
+          const raw = (await fsp.readFile(candidatePath, 'utf8')).trim();
+          if (raw) {
+            return {
+              found: true,
+              source: sourceTag,
+              slot: isUnified ? 'unified' : 'legacy',
+              unified: isUnified,
+              credTarget: slotTarget,
+              credUserName: slotAccount,
+              credPersist: 2,
+              credJson: unwrapGoKeyringPayload(raw),
+              roamingDir,
+            };
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  };
 
   const headlessAccountsDir = paths?.accountsDir || (paths?.pluginDataDir ? path.join(paths.pluginDataDir, 'accounts') : '');
   const headlessKeyPath = headlessAccountsDir ? path.join(headlessAccountsDir, 'posix_headless_master.key') : '';
@@ -699,52 +789,29 @@ export function createPosixAccountDriver(
       };
     },
     async readLiveCredential() {
-      if (keychain.probe().supported) {
-        const fromKeyring = keychain.readSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT);
-        if (fromKeyring && fromKeyring.trim()) {
-          const unwrapped = unwrapGoKeyringPayload(fromKeyring);
-          return {
-            found: true,
-            source: keychain.backend,
-            credTarget: `${ACTIVE_KEYRING_SERVICE}:${ACTIVE_KEYRING_ACCOUNT}`,
-            credUserName: ACTIVE_KEYRING_ACCOUNT,
-            credPersist: 2,
-            credJson: unwrapped,
-            roamingDir,
-          };
+      const unifiedFlagPresent = fs.existsSync(unifiedFlagPath);
+      const slotOrder = unifiedFlagPresent ? [true, false] : [false, true];
+      for (const isUnified of slotOrder) {
+        const hit = await readSlot(isUnified);
+        if (hit) {
+          return { ...hit, unifiedFlagPresent };
         }
       }
-      // Fallback to ~/.gemini/jetski-standalone-oauth-token or ~/.gemini/antigravity-cli/antigravity-oauth-token
-      for (const [candidatePath, sourceTag] of [
-        [fallbackTokenPath, 'desktop_fallback'],
-        [cliTokenPath, 'cli_token_file'],
-      ]) {
-        try {
-          if (fs.existsSync(candidatePath)) {
-            const raw = (await fsp.readFile(candidatePath, 'utf8')).trim();
-            if (raw) {
-              return {
-                found: true,
-                source: sourceTag,
-                credTarget: `${ACTIVE_KEYRING_SERVICE}:${ACTIVE_KEYRING_ACCOUNT}`,
-                credUserName: ACTIVE_KEYRING_ACCOUNT,
-                credPersist: 2,
-                credJson: unwrapGoKeyringPayload(raw),
-                roamingDir,
-              };
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
-      return { found: false, roamingDir };
+      return { found: false, unifiedFlagPresent, roamingDir };
     },
-    async writeLiveCredential(credJson) {
+    async writeLiveCredential(credJson, opts = {}) {
       const clean = String(credJson || '').trim();
       if (!clean) throw new Error('目标凭据 JSON 不能为空');
+      const isUnified = detectUnifiedCredentialSlot(clean, opts);
+      const activeAccount = isUnified ? UNIFIED_KEYRING_ACCOUNT : ACTIVE_KEYRING_ACCOUNT;
+      const inactiveAccount = isUnified ? ACTIVE_KEYRING_ACCOUNT : UNIFIED_KEYRING_ACCOUNT;
+      const activeFallback = isUnified ? unifiedFallbackTokenPath : fallbackTokenPath;
+      const inactiveFallback = isUnified ? fallbackTokenPath : unifiedFallbackTokenPath;
+      const activeCli = isUnified ? unifiedCliTokenPath : cliTokenPath;
+      const inactiveCli = isUnified ? cliTokenPath : unifiedCliTokenPath;
+
       if (keychain.probe().supported) {
-        const written = keychain.writeSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT, clean, {
+        const written = keychain.writeSecret(ACTIVE_KEYRING_SERVICE, activeAccount, clean, {
           label: 'Antigravity OAuth Credential',
         });
         if (!written.ok) {
@@ -753,22 +820,33 @@ export function createPosixAccountDriver(
       } else if (!useHeadlessEncryptedFile()) {
         throw new Error(keychain.probe().reason || '写入系统密钥库失败');
       }
-      await atomicWriteText(fallbackTokenPath, clean, { mode: 0o600 });
+      await atomicWriteText(activeFallback, clean, { mode: 0o600 });
       try {
-        fs.chmodSync(fallbackTokenPath, 0o600);
+        fs.chmodSync(activeFallback, 0o600);
       } catch {
         // ignore
       }
-      const cliDir = path.join(geminiDir, 'antigravity-cli');
-      if (fs.existsSync(cliDir) || useHeadlessEncryptedFile()) {
-        await atomicWriteText(cliTokenPath, clean, { mode: 0o600 });
+      if (fs.existsSync(cliDirPath) || useHeadlessEncryptedFile()) {
+        await atomicWriteText(activeCli, clean, { mode: 0o600 });
         try {
-          fs.chmodSync(cliTokenPath, 0o600);
+          fs.chmodSync(activeCli, 0o600);
         } catch {
           // ignore
         }
       }
-      return { ok: true };
+
+      // Atomically toggle ~/.gemini/antigravity-unified-session AFTER target slot is written, then clean inactive slot
+      await syncUnifiedFlagFile(isUnified);
+      if (keychain.probe().supported) {
+        try {
+          keychain.deleteSecret(ACTIVE_KEYRING_SERVICE, inactiveAccount);
+        } catch {
+          // best-effort cleanup
+        }
+      }
+      await fsp.rm(inactiveFallback, { force: true }).catch(() => {});
+      await fsp.rm(inactiveCli, { force: true }).catch(() => {});
+      return { ok: true, slot: isUnified ? 'unified' : 'legacy', unified: isUnified };
     },
     async protectSecret(plainText) {
       const key = useHeadlessEncryptedFile() ? getOrCreateHeadlessMasterKey() : keychain.getOrCreateVaultMasterKey();
@@ -806,10 +884,12 @@ export function createPosixAccountDriver(
         throw new Error('无效的切号事务文件');
       }
       const mode = String(tx.mode || 'switch');
-      const prevLive = await this.readLiveCredential().catch(() => ({ found: false, credJson: '' }));
+      const prevLive = await this.readLiveCredential().catch(() => ({ found: false, credJson: '', unified: false }));
       const prevOnboarding = readAppStorageOnboarding(roamingDir);
       const preSnap = {
         credJson: prevLive?.found ? prevLive.credJson : '',
+        unified: Boolean(prevLive?.unified),
+        unifiedFlagPresent: fs.existsSync(unifiedFlagPath),
         onboardingBackup: prevOnboarding ? { email: prevOnboarding.email, isGcpTos: prevOnboarding.isGcpTos } : null,
       };
       if (tx.backupFile && preSnap.credJson) {
@@ -828,12 +908,33 @@ export function createPosixAccountDriver(
           }
           const cipherText = (await fsp.readFile(tx.restoreBackupFile, 'utf8')).trim();
           const snap = JSON.parse(await this.unprotectSecret(cipherText));
-          const restoreCred =
-            String(snap?.credJson || snap?.keyring?.value || snap?.desktopFallback?.text || '').trim();
+          const wantUnified =
+            typeof snap?.unifiedFlagPresent === 'boolean'
+              ? snap.unifiedFlagPresent
+              : typeof snap?.unified === 'boolean'
+                ? snap.unified
+                : detectUnifiedCredentialSlot(snap?.credJson || '');
+          const restoreCred = wantUnified
+            ? String(
+                snap?.credJson ||
+                  snap?.unifiedKeyring?.value ||
+                  snap?.unifiedDesktopFallback?.text ||
+                  snap?.keyring?.value ||
+                  snap?.desktopFallback?.text ||
+                  '',
+              ).trim()
+            : String(
+                snap?.credJson ||
+                  snap?.keyring?.value ||
+                  snap?.desktopFallback?.text ||
+                  snap?.unifiedKeyring?.value ||
+                  snap?.unifiedDesktopFallback?.text ||
+                  '',
+              ).trim();
           if (!restoreCred) {
             throw new Error('备份快照中不包含有效凭据');
           }
-          await this.writeLiveCredential(restoreCred);
+          await this.writeLiveCredential(restoreCred, { unified: wantUnified });
           if (snap?.onboardingBackup?.email) {
             applyAppStorageOnboarding(roamingDir, snap.onboardingBackup);
           }
@@ -858,7 +959,13 @@ export function createPosixAccountDriver(
               if (e?.message?.startsWith('防串号拦截')) throw e;
             }
           }
-          await this.writeLiveCredential(credJson);
+          const targetUnified = detectUnifiedCredentialSlot(credJson, {
+            credTarget: payload?.credTarget,
+            credUserName: payload?.credUserName,
+            unified: typeof payload?.unified === 'boolean' ? payload.unified : null,
+          });
+          await this.writeLiveCredential(credJson, { unified: targetUnified });
+          tx.targetSlot = targetUnified ? 'unified' : 'legacy';
           if (tx.onboardingSync?.email) {
             applyAppStorageOnboarding(roamingDir, tx.onboardingSync);
           }
@@ -869,7 +976,7 @@ export function createPosixAccountDriver(
         return { ok: true, mode };
       } catch (err) {
         if (preSnap.credJson) {
-          await this.writeLiveCredential(preSnap.credJson).catch(() => {});
+          await this.writeLiveCredential(preSnap.credJson, { unified: preSnap.unified }).catch(() => {});
         }
         if (preSnap.onboardingBackup?.email) {
           try {

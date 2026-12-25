@@ -174,7 +174,7 @@ node scripts/install.mjs
 
 - **General (Telemetry, Quotas & Cross-Device Transfer)**: Context pie/ring chart (`256k / 512k / 1M`) + Top 5 bloat hotspots, 53-week activity heatmap, 8-category Prompt Cache drop attribution, upstream `model_id` & safety-review separate cost tracking, 4-pool quota breakdown + shared-budget estimator, `Ctrl+K` full-history search, and cross-OS `.agysess.zip` session export/import.
 - **Mastery (Multi-Agent Topology & Safety Guards)**: Live subagent/swarm graph, Codex-style grouped timeline with inline lightbox, one-click command diff/rollback (`shellSnapshot`), zero-history "Goldfish" red-team diff review, untested-edit reminders, local `rm -rf` / secret-push blocker (`dangerGuard`), and dual-mode scheduled progress summaries.
-- **Appearance (Themes, Wallpapers & Composer Studio)**: 5 contrast themes + 6 color channels, 5 built-in wallpapers + browser cutout engine, 12 glowing composer styles + AI style creator MCP, 7 CSS ambient particle effects, and reversible host localization (`host_i18n`).
+- **Appearance (Themes, Wallpapers & Composer Studio)**: 5 contrast themes + 6 color channels, 5 built-in wallpapers + browser cutout engine, 12 glowing composer styles + AI style creator MCP, 7 CSS ambient particle effects, and automatic UI language sync following official Antigravity Settings.
 - **Accounts (Opt-In Encrypted Vault)**: Hardware-backed storage (Windows DPAPI, macOS Keychain, Linux AES-256-GCM), official browser PKCE OAuth, compliant local quota sync, optional hot-swap without restart, and quota-exhaustion auto-switch + reset auto-resume.
 - **Desktop Pet (Pluggable Extension)**: Self-contained inside [`sidecars/agy_monitor/extensions/desktop_pet/`](sidecars/agy_monitor/extensions/desktop_pet/README.md) (removable with `AGY_DISABLE_EXTENSIONS=1`), featuring 6 animation tracks, 144-frame downloadable Gemini Neko pack, and [`agy-monitor_desktop_pet_mcp`](mcp_config.json) + [`desktop-pet-animator`](skills/desktop-pet-animator/SKILL.md) for AI-generated sprite sheets.
 - **CLI Companion (`agym`)**: Zero-dependency CLI supporting `status`, `usage --drops`, `watch`, `boost`, `accounts`, `statusline`, `cdp`, and standalone `web` console over SSH.
@@ -186,7 +186,7 @@ node scripts/install.mjs
 Every UI adjustment saves automatically to `~/.gemini/antigravity/plugin_data/agy-monitor/` and persists across upgrades:
 
 - **Protection Policy**: Defaults to **Block Medium/High Risk** (multi-account OAuth/switching, `app.asar`/CDP injection, and TUN-free proxy remain locked & greyed out; official binaries stay untouched).
-- **General / Mastery / Appearance / Pet**: Simplified Chinese (switchable to English in one click), `512k` context window, auto-follow latest session, scheduled summaries off by default, Daybreak theme, overlay backdrop (`25%` opacity), and Desktop Pet off by default (zero background process).
+- **General / Mastery / Appearance / Pet**: Automatically follows official Antigravity UI language (`zh-CN` / `en`), `512k` context window, auto-follow latest session, scheduled summaries off by default, Daybreak theme, wallpaper & HUD off by default, and Desktop Pet off by default (zero background process).
 
 ## Upgrade, Uninstall & Build
 
@@ -197,8 +197,13 @@ Every UI adjustment saves automatically to `~/.gemini/antigravity/plugin_data/ag
 ---
 
 <details>
-<summary><strong>Release Changelog (v1.0.0 – v1.6.1)</strong></summary>
+<summary><strong>Release Changelog (v1.0.0 – v1.6.6)</strong></summary>
 
+- **v1.6.6 (2026-12-25)**: Full Antigravity `2.43.1` dual-slot unified credential support (`slottedTokenStorage`, `~/.gemini/antigravity-unified-session`, Unified OAuth Client refresh & rollback across Win/macOS/Linux); removed legacy host language override/injection (`host_i18n`, `POST /api/language`, `app.asar` i18n hook, HUD `v2.8.0`) and made AGY Console, Desktop Pet & native HUD pill automatically follow official Antigravity `app_storage.json["agy.locale"]`.
+- **v1.6.5 (2026-12-20)**: Default composer HUD off on fresh installs (zero tray companion resident) & fixed `agy_backdrop.exe` residual tray icons on disable/mode switch.
+- **v1.6.4 (2026-12-20)**: Eliminated polling SQLite temp-sort disk writes (`PRAGMA temp_store = MEMORY` + file-fingerprint caches, Issue #21) & GitHub update-check non-API rate-limit fallback (PR #20).
+- **v1.6.3 (2026-12-17)**: Official 15-locale zero-unpack language pack switcher & retired TUN-free proxy (superseded by official system proxy).
+- **v1.6.2 (2026-12-13)**: Four-layer SSD task-log write-amplification guard (16 MB sequential cap, long-line truncation, 15s burst monitor & safe old-log cleaner).
 - **v1.6.1 (2026-12-11)**: Fix Issue #19 (Windows detached WMI/Task Scheduler `app.asar` apply worker bypassing Electron Job kill, Classic UI hydration fallback, non-default composer tooltip/popover tint leak, GPU auto-pause on blur), responsive narrow-topbar wrap, and cross-conversation real-time UI sync.
 - **v1.6.0 (2026-12-10)**: Cross-device `.agysess.zip` session export & import (SQLite WAL checkpoint, 2 MB chunked upload, project/subagent chain remapping) + Antigravity 2.0 `clip-path` browser-hole cutout so built-in subagent browser stays visible under wallpapers.
 - **v1.5.9 (2026-12-09)**: Global Rules custom preset manager modal, inline rename/delete, Markdown preview, and overwrite-on-same-name import.

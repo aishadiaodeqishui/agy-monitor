@@ -39,7 +39,7 @@
   <img src="docs/demos/hero-demo.webp" alt="AGY Console 实时主题切换、氛围特效、发光输入框与 AI 桌宠演示" width="100%" />
 </p>
 
-> **零外部 npm 依赖 · 默认「禁中高危」零侵入安全模式（不改动 `app.asar`、不读取外部 OAuth）**，开箱即用且配置实时保存；也支持在「其他」页按需解锁 4 档防封策略、免重启多账号热切、宿主深度汉化与原生持久美化。
+> **零外部 npm 依赖 · 默认「禁中高危」零侵入安全模式（不改动 `app.asar`、不读取外部 OAuth）**，开箱即用且配置实时保存；也支持在「其他」页按需解锁 4 档防封策略、免重启多账号热切与原生持久美化，界面语言自动跟随官方 Antigravity 设置。
 
 ---
 
@@ -232,7 +232,7 @@ node scripts/install.mjs
 首次安装即自动启用以下默认配置，**你在界面中的所有改动都会实时保存到 `~/.gemini/antigravity/plugin_data/agy-monitor/`，升级不丢失**：
 
 - **防封默认**：默认 **「禁中高危」**（灰显禁用多账号 OAuth/切号与宿主 `app.asar`/CDP 注入，不改动官方安装目录，保留本机官方额度）；老用户已保存配置不受影响
-- **通用**：简体中文、512k 上下文窗口上限、自动跟随最新会话
+- **通用**：自动跟随官方 Antigravity 语言设置（中/英实时同步）、512k 上下文窗口上限、自动跟随最新会话
 - **掌握**：定时总结默认关闭（可随时一键开启「自身模型」或「第三方模型」）、操作分组默认收起
 - **美化**：极昼原版配色、壁纸「星海夜行电车」（透明度 100% / 模糊 0px / 暗度 0% / 圆角 10px / 铺满裁剪）、零侵入方案一贴背透明（透显度 25%）与旧版浮窗状态栏开启
 - **桌宠**：默认关闭（关闭时零后台进程），开启后支持 `60%~500%` 缩放、自主漫步与每轮 Token/额度弹出气泡
@@ -263,7 +263,15 @@ npm run pack
 ---
 
 <details>
-<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.5）</strong></summary>
+<summary><strong>点击展开完整版本更新日志（v1.0.0 ~ v1.6.6）</strong></summary>
+
+### `v1.6.6`（2026-12-25）— 适配 Antigravity 2.43.1 双槽统一凭据切号 & 移除主窗汉化注入并自动跟随官方语言设置
+- **适配 Antigravity `2.43.1` 双槽统一凭据体系（修复账号无法识别与切号失败）**：
+  - Windows `AgyAccountTool.cs` (`v2.2.0`) 与 macOS/Linux `account_driver_posix.mjs` / `switch_worker.mjs` 全面兼容 `slottedTokenStorage` 双槽存储（`~/.gemini/antigravity-unified-session` 标志文件、`gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified` / `antigravity-oauth-token-unified` 统一槽与旧版槽位）。
+  - `--cred-read auto` 按官方槽位标志精准识别当前登录账号（支持跨槽兜底）；切号采用「原子写入并校验目标槽 → 翻转统一会话标志 → 清理非活跃槽」流程，并支持双槽完整快照备份与异常回滚。
+  - `accounts.mjs` 全链路保留 `"unified": true` 凭据属性，切号前自动将当前活跃账号同步入库，并在令牌刷新中优先匹配 Unified OAuth Client 且在遭遇 HTTP `400 unauthorized_client` 时自动回退备用 OAuth 客户端重试。
+- **移除插件内主窗口语言切换与汉化注入（原生 HUD `v2.8.0`）**：鉴于 Antigravity 官方已上线原生语言设置，移除美化页「主窗口语言」模块、`POST /api/language` 接口、旧版词典文件（`host_i18n.mjs` / `host_i18n_dict.json`）、CDP DOM 翻译替换及 `app.asar` 内的 `window.chrome.i18n` 拦截钩子，并在更新资源时自动清理残留的 `native_host_i18n.js` / `official_i18n_meta.json`。
+- **AGY 控制台、桌宠与状态栏自动跟随 Antigravity 官方语言设置**：新增 `host_locale.mjs` 以 `mtime:size` 零写入缓存只读监听官方 `app_storage.json["agy.locale"]`（未设置/`auto` 时回退跟随系统/浏览器语言，`zh*` 映射 `zh-CN`，其余映射 `en`）；在 Antigravity 设置中切换语言后，AGY 控制台、桌宠扩展与原生状态栏胶囊自动热更新，无需手动切换或重启。
 
 ### `v1.6.5`（2026-12-20）— 默认关闭输入框状态栏（零托盘常驻）& 彻底修复桌面伴侣关闭/切换模式残留
 - **全新安装默认关闭「输入框状态栏」（零外部托盘进程）**：Windows / macOS / Linux 全新安装默认关闭 `hudEnabled` 与壁纸，不再一装插件就拉起 `agy_backdrop.exe` 常驻系统托盘；已开启并持久化 `hudEnabled: true` 的老用户不受影响。
@@ -507,7 +515,7 @@ npm run pack
 - **默认零侵入运行**：首次安装默认处于防封模式 **「禁中高危」**，仅安装于 `~/.gemini/config/plugins/agy-monitor`，**不修改** Antigravity 安装目录、`app.asar` 或宿主 `~/.gemini/config/config.json`，不读取/刷新外部 OAuth 凭证，不拦截代理流量。如需完全禁止本机回环额度 RPC，可切换至「极致防封」并改用官方 CLI `statusLine` 被动同步。
 - **可选高危/中危功能与官方条款提示**：根据 [Google Antigravity 服务条款](https://antigravity.google/terms/) 第 6 条：
   - **多账号 OAuth / 切号** 涉及条款 `6(a)`（官方运行时外使用 OAuth 凭证）与 `6(c)`（权益池化/多号轮换风险）；
-  - **原生持久注入（`app.asar`）/ CDP 注入 / 主窗口语言切换** 涉及条款 `6(b)`（修改或介入官方 Antigravity 运行时，官方允许清单仅适用于未修改的官方客户端）。
+  - **原生持久注入（`app.asar`）/ CDP 注入** 涉及条款 `6(b)`（修改或介入官方 Antigravity 运行时，官方允许清单仅适用于未修改的官方客户端）。
   - 以上能力默认锁定灰显，仅在用户在「其他」页主动降级或关闭防封模式并在弹窗中明确确认后才解锁。
 - **免责声明**：本项目为开源技术研究与辅助工具，所有配置与凭据仅保存于用户本机，绝不上传或外传。主动调低或关闭防封模式属用户自主知情行为，可能触发 Google Antigravity 服务访问受限或暂停（依据官方条款通常仅影响 Antigravity 访问权限且提供申诉通道，不影响 Google 主账号）。因使用、修改本插件或降级/关闭防封模式所导致的任何账号受限、配额异常、客户端损坏或数据损失，均由使用者自行承担，插件作者及贡献者不承担任何直接或间接责任。
 

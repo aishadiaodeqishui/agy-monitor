@@ -60,6 +60,21 @@ export const AUTO_SWITCH_CROSS_ACCOUNT_SETTLE_MS = 15 * 1000;
 export const QUOTA_ERROR_FRESHNESS_MS = 90 * 1000;
 export const WINDOWS_CRED_MAX_BLOB_BYTES = 5 * 512; // 2560 bytes (Windows CredWriteW limit)
 export const NATIVE_OAUTH_USER_AGENT = 'vscode/1.X.X (Antigravity/4.3.0)';
+export const LEGACY_CRED_TARGET = 'gemini:antigravity';
+export const LEGACY_CRED_USER = 'antigravity';
+export const UNIFIED_CRED_TARGET = 'gemini:antigravity-unified';
+export const UNIFIED_CRED_USER = 'antigravity-unified';
+
+export function isUnifiedCredential(credObj, secret = null) {
+  if (credObj && typeof credObj === 'object' && credObj.unified === true) return true;
+  if (secret && typeof secret === 'object') {
+    if (secret.unified === true || secret.slot === 'unified') return true;
+    const t = String(secret.credTarget || secret.target || '').trim().toLowerCase();
+    const u = String(secret.credUserName || secret.userName || '').trim().toLowerCase();
+    if (t.includes('antigravity-unified') || u === UNIFIED_CRED_USER) return true;
+  }
+  return false;
+}
 const MAX_HANDLED_QUOTA_ERRORS = 40;
 export const MAX_QUOTA_ERROR_STAMP_CACHE = 64;
 const OAUTH_SCAN_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -591,10 +606,15 @@ export async function discoverLocalOAuthClient({
         };
       });
       const primary = candidateClients[0];
+      const unifiedClientId =
+        ids.find((cid) => cid.startsWith('884354919052-')) ||
+        ids.find((cid) => cid !== primary.clientId && !cid.startsWith('1071006060591-')) ||
+        '';
 
       cachedLocalOAuthClient = {
         clientId: primary.clientId,
         clientSecret: primary.clientSecret,
+        unifiedClientId,
         candidateSecrets: primary.candidateSecrets,
         candidateClients,
         source: 'local_binary',
@@ -1550,7 +1570,7 @@ function computeRefreshTokenHash(refreshToken) {
  */
 export function buildCockpitCredentialPayload(
   credObj,
-  { maxBytes = WINDOWS_CRED_MAX_BLOB_BYTES, nowMs = Date.now(), hotSwap = false, targetEmail = '' } = {},
+  { maxBytes = WINDOWS_CRED_MAX_BLOB_BYTES, nowMs = Date.now(), hotSwap = false, targetEmail = '', unified = null } = {},
 ) {
   if (!credObj || typeof credObj !== 'object') {
     throw new Error('凭据对象无效');
@@ -1572,6 +1592,7 @@ export function buildCockpitCredentialPayload(
     (typeof tok.id_token === 'string' && tok.id_token.trim()) ||
     '';
   const resolvedEmail = sanitizeEmail(targetEmail || credObj.id_token_email || '');
+  const isUnified = typeof unified === 'boolean' ? unified : Boolean(credObj.unified === true);
 
   const basePayload = {
     token: {
@@ -1584,12 +1605,15 @@ export function buildCockpitCredentialPayload(
         : {}),
     },
     auth_method: 'consumer',
+    ...(isUnified ? { unified: true } : {}),
     ...(hotSwap
       ? {
           writer_id: crypto.randomBytes(32).toString('base64url'),
           ...(resolvedEmail ? { id_token_email: resolvedEmail } : {}),
         }
-      : {}),
+      : isUnified && resolvedEmail
+        ? { id_token_email: resolvedEmail }
+        : {}),
   };
 
   let payload = idToken ? { ...basePayload, id_token: idToken } : basePayload;
@@ -1618,6 +1642,7 @@ export function buildCockpitCredentialPayload(
     json,
     byteLength,
     idTokenOmittedForSize,
+    unified: isUnified,
   };
 }
 
@@ -2069,6 +2094,8 @@ export async function refreshAccessTokenForCredential(
     '';
   const refreshToken = extractRefreshToken(credObj);
   const expiryMs = extractTokenExpiryMs(credObj);
+  const isUnifiedCred = Boolean(credObj.unified === true);
+  const intrinsicCid = extractPreferredClientIdFromCred(credObj, '');
   const preferredCid = extractPreferredClientIdFromCred(credObj, preferredClientId);
 
   if (!forceRefresh && existingAccess && expiryMs > 0 && expiryMs - nowMs > OAUTH_REFRESH_SAFETY_MS) {
@@ -2117,10 +2144,16 @@ export async function refreshAccessTokenForCredential(
     rawClients.flatMap((c) => [c.clientSecret, ...(c.candidateSecrets || [])]),
   );
 
+  const discoveredUnifiedCid =
+    (typeof client.unifiedClientId === 'string' && client.unifiedClientId.trim()) ||
+    rawClients.find((c) => String(c.clientId || '').startsWith('884354919052-'))?.clientId ||
+    '';
+
   // Build ordered (clientId, clientSecret) attempts:
-  // 1) preferredClientId (from account cache / JWT aud) with its matched secret first
-  // 2) primary & alternate discovered clients with their primary matched secrets
-  // 3) cross-secret fallbacks only if primary pairs return invalid_client/unauthorized_client
+  // 1) For unified tokens, prefer token-intrinsic clientId or discovered unifiedClientId BEFORE any stale legacy cache
+  // 2) For legacy tokens, prefer preferredCid (from account cache / JWT aud) with its matched secret first
+  // 3) primary & alternate discovered clients with their primary matched secrets
+  // 4) cross-secret fallbacks only if primary pairs return invalid_client/unauthorized_client
   const attempts = [];
   const seenAttempt = new Set();
   const pushAttempt = (cid, sec) => {
@@ -2133,21 +2166,32 @@ export async function refreshAccessTokenForCredential(
     attempts.push({ clientId: cleanId, clientSecret: cleanSec });
   };
 
-  if (preferredCid) {
-    const matchedEntry = rawClients.find((c) => c.clientId === preferredCid);
+  const effectivePrimaryCid = isUnifiedCred
+    ? intrinsicCid || discoveredUnifiedCid || (preferredCid !== client.clientId ? preferredCid : '')
+    : preferredCid;
+
+  if (effectivePrimaryCid) {
+    const matchedEntry = rawClients.find((c) => c.clientId === effectivePrimaryCid);
     if (matchedEntry) {
-      pushAttempt(preferredCid, matchedEntry.clientSecret);
+      pushAttempt(effectivePrimaryCid, matchedEntry.clientSecret);
     } else if (allSecrets[0]) {
-      pushAttempt(preferredCid, allSecrets[0]);
+      pushAttempt(effectivePrimaryCid, allSecrets[0]);
     }
   }
-  for (const c of rawClients) {
+  const orderedClients = isUnifiedCred
+    ? [
+        ...rawClients.filter((c) => c.clientId === discoveredUnifiedCid),
+        ...rawClients.filter((c) => c.clientId !== discoveredUnifiedCid && c.clientId !== client.clientId),
+        ...rawClients.filter((c) => c.clientId === client.clientId),
+      ]
+    : rawClients;
+  for (const c of orderedClients) {
     pushAttempt(c.clientId, c.clientSecret);
   }
-  if (preferredCid) {
-    for (const sec of allSecrets) pushAttempt(preferredCid, sec);
+  if (effectivePrimaryCid) {
+    for (const sec of allSecrets) pushAttempt(effectivePrimaryCid, sec);
   }
-  for (const c of rawClients) {
+  for (const c of orderedClients) {
     for (const sec of uniqueStrings([...(c.candidateSecrets || []), ...allSecrets])) {
       pushAttempt(c.clientId, sec);
     }
@@ -2207,9 +2251,9 @@ export async function refreshAccessTokenForCredential(
         bannedErr.code = 'ACCOUNT_BANNED';
         throw bannedErr;
       }
-      if (res.status === 401 && /invalid_client|unauthorized_client/i.test(errText)) {
+      if ((res.status === 400 || res.status === 401) && /invalid_client|unauthorized_client/i.test(errText)) {
         lastClientErr = new Error(
-          `Google OAuth 客户端校验失败 (HTTP 401)${errDetail ? `: ${errDetail}` : ''}`,
+          `Google OAuth 客户端校验失败 (HTTP ${res.status})${errDetail ? `: ${errDetail}` : ''}`,
         );
         lastClientErr.status = 401;
         lastClientErr.code = 'CLIENT_MISMATCH';
@@ -2230,8 +2274,12 @@ export async function refreshAccessTokenForCredential(
         invalidGrantErr.status = 401;
         invalidGrantErr.code = 'RT_EXPIRED';
         invalidGrantClientIds.add(attempt.clientId);
-        // Stop immediately on primary/preferred client so we never spam Google with repeated failed grants
-        if (attempt.clientId === preferredCid || attempt.clientId === client.clientId) {
+        // Stop immediately on matched primary client so we never spam Google with repeated failed grants;
+        // for unified tokens, never short-circuit on a stale legacy clientId before trying the unified client.
+        const isAuthoritativeClient = isUnifiedCred
+          ? Boolean(effectivePrimaryCid && attempt.clientId === effectivePrimaryCid)
+          : attempt.clientId === preferredCid || attempt.clientId === client.clientId;
+        if (isAuthoritativeClient) {
           throw invalidGrantErr;
         }
         break;
@@ -3705,6 +3753,7 @@ export function normalizeCredentialObject(rawObj, fallbackEmail = '') {
     token: tokenPayload,
     auth_method:
       (typeof rawObj.auth_method === 'string' && rawObj.auth_method.trim()) || 'consumer',
+    ...(rawObj.unified === true ? { unified: true } : {}),
     ...(idToken ? { id_token: idToken } : {}),
   };
 
@@ -3774,6 +3823,12 @@ export function parseImportPayload(rawInput, { fallbackEmail = '', fallbackRemar
         : 'auto'
       : '';
 
+    const itemIsUnified = isUnifiedCredential(norm.credObj, item);
+    const finalCredObj =
+      itemIsUnified && norm.credObj.unified !== true
+        ? { ...norm.credObj, unified: true }
+        : norm.credObj;
+
     parsedEntries.push({
       email: finalEmail,
       remark: sanitizeRemark(item.remark ?? item.note ?? (idx === 0 ? cleanFallbackRemark : '')),
@@ -3784,15 +3839,19 @@ export function parseImportPayload(rawInput, { fallbackEmail = '', fallbackRemar
       enabled: item.enabled !== false,
       credTarget: typeof item.credTarget === 'string' && item.credTarget.trim()
         ? item.credTarget.trim()
-        : 'gemini:antigravity',
+        : itemIsUnified
+          ? UNIFIED_CRED_TARGET
+          : LEGACY_CRED_TARGET,
       credUserName: typeof item.credUserName === 'string' && item.credUserName.trim()
         ? item.credUserName.trim()
-        : 'antigravity',
+        : itemIsUnified
+          ? UNIFIED_CRED_USER
+          : LEGACY_CRED_USER,
       credPersist: Number.isInteger(Number(item.credPersist)) && Number(item.credPersist) > 0
         ? Number(item.credPersist)
         : 2,
-      credJson: norm.credJson,
-      authMethod: norm.credObj.auth_method || 'oauth',
+      credJson: JSON.stringify(finalCredObj),
+      authMethod: finalCredObj.auth_method || 'oauth',
       credentialUserScope:
         typeof item.credentialUserScope === 'string' ? item.credentialUserScope.trim() : '',
       quota: item.quota && typeof item.quota === 'object' ? normalizeStoredQuota(item.quota) : null,
@@ -4183,11 +4242,17 @@ export function createWindowsAccountDriver(paths, storage) {
       return ensureAccountTool(paths);
     },
     async readLiveCredential() {
-      const res = await runToolJson(['--cred-read', 'gemini:antigravity']);
+      const res = await runToolJson(['--cred-read', 'auto']);
       if (!res?.found || !res.blobBase64) {
         return { found: false, roamingDir };
       }
       const credJson = Buffer.from(res.blobBase64, 'base64').toString('utf8');
+      const isUnified = Boolean(
+        res.unified === true ||
+          res.slot === 'unified' ||
+          String(res.target || '').toLowerCase().includes('antigravity-unified') ||
+          String(res.userName || '').toLowerCase() === UNIFIED_CRED_USER,
+      );
       let credentialUserScope = '';
       const scopePath = path.join(roamingDir, 'credential-user-scope');
       try {
@@ -4199,8 +4264,11 @@ export function createWindowsAccountDriver(paths, storage) {
       }
       return {
         found: true,
-        credTarget: res.target || 'gemini:antigravity',
-        credUserName: res.userName || 'antigravity',
+        slot: isUnified ? 'unified' : 'legacy',
+        unified: isUnified,
+        unifiedFlagPresent: Boolean(res.unifiedFlagPresent),
+        credTarget: res.target || (isUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET),
+        credUserName: res.userName || (isUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER),
         credPersist: Number(res.persist) || 2,
         credJson,
         lastWrittenUtc: res.lastWrittenUtc || '',
@@ -4584,13 +4652,16 @@ export function createAccountManager({
           emailSource = 'app_storage';
         }
       }
+      const isUnified = isUnifiedCredential(parsed, live);
       return {
         supported: true,
         email,
         emailSource,
         found: true,
+        unified: isUnified,
+        slot: isUnified ? 'unified' : 'legacy',
         refreshTokenHash,
-        live: { ...live, credJson: cleanJson },
+        live: { ...live, unified: isUnified, slot: isUnified ? 'unified' : 'legacy', credJson: cleanJson },
         parsed,
       };
     } catch {
@@ -4892,26 +4963,40 @@ export function createAccountManager({
     }
     const existingRefresh = existingParsed ? extractRefreshToken(existingParsed) : '';
     const existingExpiryMs = existingParsed ? extractTokenExpiryMs(existingParsed) : 0;
+    const liveUnified = isUnifiedCredential(liveInfo.parsed, liveInfo.live);
+    const existingUnified = isUnifiedCredential(existingParsed, existingSecret);
+    const liveTarget =
+      liveInfo.live.credTarget || (liveUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET);
+    const liveUser =
+      liveInfo.live.credUserName || (liveUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER);
+    const refreshOrSlotChanged = existingRefresh !== liveRefresh || existingUnified !== liveUnified;
     const shouldUpdateVault =
       !existingSecret ||
-      existingRefresh !== liveRefresh ||
+      refreshOrSlotChanged ||
       (liveExpiryMs > 0 && liveExpiryMs > existingExpiryMs + 5_000);
 
     if (liveExpiryMs > 0 && liveExpiryMs > (Number(acc.tokenExpiryMs) || 0)) {
       acc.tokenExpiryMs = liveExpiryMs;
     }
-    if (liveClientId && !acc.oauthClientId) {
+    if (refreshOrSlotChanged) {
+      acc.oauthClientId = liveClientId || '';
+    } else if (liveClientId && !acc.oauthClientId) {
       acc.oauthClientId = liveClientId;
     }
     if (liveRtHash && acc.refreshTokenHash !== liveRtHash) {
       acc.refreshTokenHash = liveRtHash;
     }
     if (shouldUpdateVault) {
+      const credObjToStore =
+        liveUnified && liveInfo.parsed.unified !== true
+          ? { ...liveInfo.parsed, unified: true }
+          : liveInfo.parsed;
       vault.secrets[acc.id] = {
-        credTarget: liveInfo.live.credTarget || existingSecret?.credTarget || 'gemini:antigravity',
-        credUserName: liveInfo.live.credUserName || existingSecret?.credUserName || 'antigravity',
+        credTarget: liveTarget,
+        credUserName: liveUser,
         credPersist: Number(liveInfo.live.credPersist) || Number(existingSecret?.credPersist) || 2,
-        credJson: liveInfo.live.credJson,
+        credJson:
+          credObjToStore === liveInfo.parsed ? liveInfo.live.credJson : JSON.stringify(credObjToStore),
         credentialUserScope: liveInfo.live.credentialUserScope || existingSecret?.credentialUserScope || '',
         capturedAtMs: ts,
       };
@@ -5163,6 +5248,14 @@ export function createAccountManager({
     const ts = now();
     const explicitGroup = sanitizeAccountGroup(group, '');
 
+    const liveIsUnified = isUnifiedCredential(parsedCred, live);
+    const credJsonToStore =
+      liveIsUnified && parsedCred.unified !== true
+        ? JSON.stringify({ ...parsedCred, unified: true })
+        : cleanLiveJson;
+    const liveCredTarget = live.credTarget || (liveIsUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET);
+    const liveCredUserName = live.credUserName || (liveIsUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER);
+
     return withStoreLock(async () => {
       const [index, vault] = await Promise.all([readIndex(), readVault()]);
       let existing = index.accounts.find((a) => sanitizeEmail(a.email) === email);
@@ -5193,6 +5286,7 @@ export function createAccountManager({
         applyDetectedTierToAccount(existing, liveQuota?.planTier || '', liveQuota?.rawTierName || '');
         index.accounts.unshift(existing);
       } else {
+        const prevRtHash = String(existing.refreshTokenHash || '').trim();
         existing.updatedAtMs = ts;
         existing.lastUsedAtMs = ts;
         existing.authMethod = norm.credObj.auth_method || existing.authMethod || 'consumer';
@@ -5201,7 +5295,11 @@ export function createAccountManager({
         existing.invalidRefreshHash = '';
         existing.onboardingAccepted = true;
         if (typeof obIsGcpTos === 'boolean') existing.isGcpTos = obIsGcpTos;
-        if (credClientId) existing.oauthClientId = credClientId;
+        if (credClientId) {
+          existing.oauthClientId = credClientId;
+        } else if ((rtHash && prevRtHash && rtHash !== prevRtHash) || liveIsUnified) {
+          existing.oauthClientId = '';
+        }
         existing.hasRefreshToken = Boolean(extractRefreshToken(norm.credObj));
         clearAccountErrorFields(existing);
         applyDetectedTierToAccount(existing, liveQuota?.planTier || '', liveQuota?.rawTierName || '');
@@ -5221,10 +5319,10 @@ export function createAccountManager({
       index.groups = normalizeAccountGroups(index.groups, index.accounts);
       index.activeAccountId = existing.id;
       vault.secrets[existing.id] = {
-        credTarget: live.credTarget || 'gemini:antigravity',
-        credUserName: live.credUserName || 'antigravity',
+        credTarget: liveCredTarget,
+        credUserName: liveCredUserName,
         credPersist: Number(live.credPersist) || 2,
-        credJson: cleanLiveJson,
+        credJson: credJsonToStore,
         credentialUserScope: live.credentialUserScope || '',
         capturedAtMs: ts,
       };
@@ -6213,7 +6311,29 @@ export function createAccountManager({
         }
       }
 
+      // Pre-switch: preserve the currently active account's live credential (including unified slot upgrades)
+      // into the vault before switching away, even when quota polling is disabled or skipped.
+      if (liveInfo?.found && liveInfo.email) {
+        const currentAcc = index.accounts.find(
+          (a) => a.id !== id && sanitizeEmail(a.email) === liveInfo.email,
+        );
+        if (currentAcc) {
+          await withStoreLock(async () => {
+            const [freshIndex, freshVault] = await Promise.all([readIndex(), readVault()]);
+            const freshCurrent = freshIndex.accounts.find((a) => a.id === currentAcc.id);
+            if (freshCurrent && syncLiveCredentialIntoVaultLocked(freshCurrent, freshVault, liveInfo, ts, freshIndex.accounts)) {
+              freshCurrent.updatedAtMs = ts;
+              await writeVault(freshVault);
+              await writeIndex(freshIndex);
+            }
+          }).catch(() => {});
+        }
+      }
+
       const useHotSwap = !forceRestart && Boolean(index?.settings?.instantHotSwitch);
+      const targetIsUnified = isUnifiedCredential(targetCredForInjection, secret);
+      const targetCredTarget = targetIsUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET;
+      const targetCredUserName = targetIsUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER;
 
       // Build exact Cockpit minimal official credential payload + validate Windows 2560-byte cap
       let cockpitPayload;
@@ -6222,6 +6342,7 @@ export function createAccountManager({
           nowMs: ts,
           hotSwap: useHotSwap,
           targetEmail: target.email,
+          unified: targetIsUnified,
         });
       } catch (err) {
         return {
@@ -6254,9 +6375,10 @@ export function createAccountManager({
       if (useHotSwap) {
         const sealedPayload = await activeDriver.protectSecret(
           JSON.stringify({
-            credTarget: 'gemini:antigravity',
-            credUserName: 'antigravity',
+            credTarget: targetCredTarget,
+            credUserName: targetCredUserName,
             credPersist: 2,
+            unified: targetIsUnified,
             credJson: cockpitPayload.json,
           }),
         );
@@ -6269,6 +6391,7 @@ export function createAccountManager({
           mode: 'switch',
           hotSwap: true,
           stage: 'applying_live',
+          targetSlot: targetIsUnified ? 'unified' : 'legacy',
           driverBackend: activeDriver.backend || '',
           ...(headlessKeyPath ? { headlessKeyPath } : {}),
           targetAccountId: target.id,
@@ -6288,7 +6411,11 @@ export function createAccountManager({
           if (typeof activeDriver.applyLiveTransaction === 'function') {
             await activeDriver.applyLiveTransaction(paths.accountSwitchTxFile);
           } else if (typeof activeDriver.writeLiveCredential === 'function') {
-            await activeDriver.writeLiveCredential(cockpitPayload.json);
+            await activeDriver.writeLiveCredential(cockpitPayload.json, {
+              unified: targetIsUnified,
+              credTarget: targetCredTarget,
+              credUserName: targetCredUserName,
+            });
             await fsp.rm(payloadFile, { force: true }).catch(() => {});
           } else {
             throw new Error('当前平台凭据驱动不支持无感秒切写入');
@@ -6381,9 +6508,10 @@ export function createAccountManager({
       // Seal one-time switch payload with DPAPI (strict Cockpit-aligned minimal credential only)
       const sealedPayload = await activeDriver.protectSecret(
         JSON.stringify({
-          credTarget: 'gemini:antigravity',
-          credUserName: 'antigravity',
+          credTarget: targetCredTarget,
+          credUserName: targetCredUserName,
           credPersist: 2,
+          unified: targetIsUnified,
           credJson: cockpitPayload.json,
         }),
       );
@@ -6436,6 +6564,7 @@ export function createAccountManager({
         id: txId,
         mode: 'switch',
         stage: 'queued',
+        targetSlot: targetIsUnified ? 'unified' : 'legacy',
         driverBackend: activeDriver.backend || '',
         ...(headlessKeyPath ? { headlessKeyPath } : {}),
         ...(shouldSkipRelaunch ? { skipRelaunch: true } : {}),
@@ -6778,11 +6907,19 @@ export function createAccountManager({
 
           index.groups = normalizeAccountGroups(index.groups, index.accounts);
 
+          const oauthIsUnified =
+            Boolean(oauthClient?.unifiedClientId && clientId === oauthClient.unifiedClientId) ||
+            String(clientId || '').startsWith('884354919052-');
+          const oauthCredToStore =
+            oauthIsUnified && norm.credObj.unified !== true
+              ? { ...norm.credObj, unified: true }
+              : norm.credObj;
+
           vault.secrets[existing.id] = {
-            credTarget: 'gemini:antigravity',
-            credUserName: 'antigravity',
+            credTarget: oauthIsUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET,
+            credUserName: oauthIsUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER,
             credPersist: 2,
-            credJson: JSON.stringify(norm.credObj),
+            credJson: JSON.stringify(oauthCredToStore),
             credentialUserScope: '',
             capturedAtMs: ts,
           };

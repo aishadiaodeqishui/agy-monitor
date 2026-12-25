@@ -8,6 +8,7 @@ import {
   applyDomI18n,
   createTranslator,
   normalizeLang,
+  resolveFollowHostLanguage,
   setLanguage as setGlobalLanguage,
 } from "./i18n.js";
 import { createContextPie } from "./components/context_pie.js";
@@ -167,6 +168,31 @@ function initSubnavTabs(cleanups, onTabChange) {
   return { registerSubnavTab, activateTab, syncGlider };
 }
 
+function resolveEffectiveConsoleLang(payload = null) {
+  const browserLocale =
+    typeof window !== "undefined" && typeof window.navigator?.language === "string"
+      ? window.navigator.language
+      : "";
+  const rawHostLocale = typeof payload?.hostLocale === "string" ? payload.hostLocale.trim() : "";
+  if (rawHostLocale && rawHostLocale.toLowerCase() !== "auto") {
+    return resolveFollowHostLanguage(rawHostLocale, browserLocale);
+  }
+  if (payload?.languageSource === "system_auto") {
+    return resolveFollowHostLanguage(
+      "",
+      browserLocale || payload?.uiLanguage || payload?.language || ""
+    );
+  }
+  const explicitUi =
+    (typeof payload?.uiLanguage === "string" && payload.uiLanguage.trim()) ||
+    (typeof payload?.language === "string" && payload.language.trim()) ||
+    "";
+  if (explicitUi) {
+    return resolveFollowHostLanguage(explicitUi, browserLocale);
+  }
+  return resolveFollowHostLanguage("", browserLocale);
+}
+
 let activeController = null;
 
 /**
@@ -191,7 +217,9 @@ export function mountMonitorApp() {
   const otherAboutIssueBtn = document.getElementById("otherAboutIssueBtn");
   const toastBanner = document.getElementById("toastBanner");
 
-  let translator = createTranslator("zh-CN");
+  const initialLang = resolveEffectiveConsoleLang(null);
+  let translator = createTranslator(initialLang);
+  setGlobalLanguage(initialLang);
   let toastTimer = null;
   let updateCheckTimer = null;
   let pollTimer = null;
@@ -216,7 +244,7 @@ export function mountMonitorApp() {
   };
 
   const state = {
-    language: "zh-CN",
+    language: initialLang,
     followLatest: true,
     lockedConvId: "",
     autoLockedForSwitch: false,
@@ -408,7 +436,7 @@ export function mountMonitorApp() {
     if (!target || typeof target.closest !== "function") return null;
     if (target.closest(".modal-overlay")) return null;
 
-    // 1. Direct or ancestor match (locked cards, language section, accounts toolbar)
+    // 1. Direct or ancestor match (locked cards, accounts toolbar)
     const direct = target.closest("[data-antiban-lock-tip]");
     if (direct && !direct.hidden) return direct;
 
@@ -639,9 +667,6 @@ export function mountMonitorApp() {
     if (payload?.themeState) {
       components.themeStudio?.applyThemeState?.(payload.themeState);
     }
-    if (typeof payload?.language === "string" && payload.language.trim()) {
-      components.themeStudio?.setLanguage?.(payload.language.trim());
-    }
     components.themeStudio?.refreshBackdropStatus?.();
     if (typeof payload?.quotaQueryEnabled === "boolean" && payload.quotaQueryEnabled !== state.quotaQueryEnabled) {
       void applyQuotaQueryEnabled(payload.quotaQueryEnabled, payload.quotaCompliance || null, {
@@ -688,7 +713,10 @@ export function mountMonitorApp() {
       }
       state.configuredRulesTokens = resolveConfiguredRulesTokens(prefs);
       components.contextPie?.setConfiguredRulesTokens?.(state.configuredRulesTokens);
-      // AGY Console UI stays fixed in zh-CN; language setting exclusively controls Antigravity host UI via CDP.
+      const nextUiLang = resolveEffectiveConsoleLang(prefs);
+      if (nextUiLang !== state.language) {
+        applyLanguage(nextUiLang);
+      }
       components.themeStudio?.update(prefs);
       components.themeStudio?.setAntiBanMode?.(abPolicy.blockHostInject);
       components.modelAndPrompt?.update(prefs);
@@ -786,6 +814,13 @@ export function mountMonitorApp() {
           syncPreferencesThrottled({ force: true });
         }
         lastConfigStamp = data.configStamp;
+      }
+
+      if (data && (data.hostLocale !== undefined || data.uiLanguage || data.languageSource)) {
+        const snapLang = resolveEffectiveConsoleLang(data);
+        if (snapLang !== state.language) {
+          applyLanguage(snapLang);
+        }
       }
 
       if (data && !data.unchanged) {
@@ -1113,9 +1148,6 @@ export function mountMonitorApp() {
       } else {
         subnav.syncGlider();
       }
-    },
-    onLanguageChange: () => {
-      // Language selector switches Antigravity host UI only; AGY Console stays fixed in Simplified Chinese.
     },
     onToast: showToast,
   });

@@ -18,9 +18,16 @@ namespace AgyAccountTool
         private const int CRED_MAX_CREDENTIAL_BLOB_SIZE = 5 * 512; // 2560 bytes (Windows CredWriteW limit)
         private const int ERROR_NOT_ENOUGH_MEMORY = 8;
         private const uint WM_CLOSE = 0x0010;
+        private const string LEGACY_CRED_TARGET = "gemini:antigravity";
+        private const string LEGACY_CRED_USER = "antigravity";
+        private const string UNIFIED_CRED_TARGET = "gemini:antigravity-unified";
+        private const string UNIFIED_CRED_USER = "antigravity-unified";
+        private const string UNIFIED_SESSION_FLAG_FILE = "antigravity-unified-session";
         private const string DESKTOP_FALLBACK_FILE = "jetski-standalone-oauth-token";
+        private const string DESKTOP_UNIFIED_FALLBACK_FILE = "jetski-standalone-oauth-token-unified";
         private const string CLI_DIR_NAME = "antigravity-cli";
         private const string CLI_SESSION_FILE = "antigravity-oauth-token";
+        private const string CLI_UNIFIED_SESSION_FILE = "antigravity-oauth-token-unified";
 
         [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr credentialPtr);
@@ -81,12 +88,12 @@ namespace AgyAccountTool
             {
                 if (cmd == "--version")
                 {
-                    WriteJson(new Dictionary<string, object> { { "ok", true }, { "version", "2.1.0" } });
+                    WriteJson(new Dictionary<string, object> { { "ok", true }, { "version", "2.2.0" } });
                     return 0;
                 }
                 if (cmd == "--cred-read")
                 {
-                    string target = args.Length > 1 ? args[1] : "gemini:antigravity";
+                    string target = args.Length > 1 ? args[1] : "auto";
                     return HandleCredRead(target);
                 }
                 if (cmd == "--cred-write")
@@ -173,35 +180,108 @@ namespace AgyAccountTool
             return Path.Combine(home ?? "", ".gemini");
         }
 
-        private static string GetDesktopFallbackPath(string geminiDir)
+        private static string GetUnifiedFlagPath(string geminiDir)
         {
-            return Path.Combine(geminiDir, DESKTOP_FALLBACK_FILE);
+            return Path.Combine(geminiDir, UNIFIED_SESSION_FLAG_FILE);
         }
 
-        private static string GetInitializedCliSessionPath(string geminiDir)
+        private static bool IsUnifiedFlagPresent(string geminiDir)
+        {
+            try
+            {
+                return File.Exists(GetUnifiedFlagPath(geminiDir));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void SetUnifiedFlag(string geminiDir, bool present)
+        {
+            string flagPath = GetUnifiedFlagPath(geminiDir);
+            if (present)
+            {
+                string dir = Path.GetDirectoryName(flagPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                if (!File.Exists(flagPath))
+                {
+                    using (FileStream fs = File.Open(flagPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite)) { }
+                }
+            }
+            else
+            {
+                try { if (File.Exists(flagPath)) File.Delete(flagPath); } catch { }
+            }
+        }
+
+        private static string GetDesktopFallbackPath(string geminiDir, bool unified)
+        {
+            return Path.Combine(geminiDir, unified ? DESKTOP_UNIFIED_FALLBACK_FILE : DESKTOP_FALLBACK_FILE);
+        }
+
+        private static string GetDesktopFallbackPath(string geminiDir)
+        {
+            return GetDesktopFallbackPath(geminiDir, false);
+        }
+
+        private static string GetInitializedCliSessionPath(string geminiDir, bool unified)
         {
             string cliDir = Path.Combine(geminiDir, CLI_DIR_NAME);
             if (Directory.Exists(cliDir))
             {
-                return Path.Combine(cliDir, CLI_SESSION_FILE);
+                return Path.Combine(cliDir, unified ? CLI_UNIFIED_SESSION_FILE : CLI_SESSION_FILE);
             }
             return null;
         }
 
-        private static Dictionary<string, object> ReadSystemCredentialInternal(string preferredTarget)
+        private static string GetInitializedCliSessionPath(string geminiDir)
         {
+            return GetInitializedCliSessionPath(geminiDir, false);
+        }
+
+        private static bool IsUnifiedTargetName(string target, string userName)
+        {
+            string t = (target ?? "").Trim();
+            string u = (userName ?? "").Trim();
+            return t.IndexOf("antigravity-unified", StringComparison.OrdinalIgnoreCase) >= 0
+                || string.Equals(u, UNIFIED_CRED_USER, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsUnifiedCredJson(JavaScriptSerializer ser, string credJson)
+        {
+            if (string.IsNullOrEmpty(credJson)) return false;
+            try
+            {
+                Dictionary<string, object> parsed = ser.Deserialize<Dictionary<string, object>>(credJson);
+                if (parsed != null && parsed.ContainsKey("unified") && parsed["unified"] != null)
+                {
+                    return Convert.ToBoolean(parsed["unified"]);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static Dictionary<string, object> ReadSystemCredentialExact(string baseTarget)
+        {
+            string canonical = string.IsNullOrEmpty(baseTarget) ? LEGACY_CRED_TARGET : baseTarget;
+            bool isUnified = IsUnifiedTargetName(canonical, null);
             List<string> candidates = new List<string>();
-            if (!string.IsNullOrEmpty(preferredTarget))
+            candidates.Add(canonical);
+            string legacyPrefix = "LegacyGeneric:target=";
+            if (canonical.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                candidates.Add(preferredTarget);
+                string bare = canonical.Substring(legacyPrefix.Length);
+                if (!string.IsNullOrEmpty(bare) && !candidates.Contains(bare)) candidates.Add(bare);
             }
-            if (!candidates.Contains("gemini:antigravity"))
+            else
             {
-                candidates.Add("gemini:antigravity");
-            }
-            if (!candidates.Contains("LegacyGeneric:target=gemini:antigravity"))
-            {
-                candidates.Add("LegacyGeneric:target=gemini:antigravity");
+                string prefixed = legacyPrefix + canonical;
+                if (!candidates.Contains(prefixed)) candidates.Add(prefixed);
             }
 
             foreach (string target in candidates)
@@ -232,8 +312,10 @@ namespace AgyAccountTool
                             { "ok", true },
                             { "found", true },
                             { "source", "windows_credential_manager" },
+                            { "slot", isUnified ? "unified" : "legacy" },
+                            { "unified", isUnified },
                             { "target", cred.TargetName ?? target },
-                            { "userName", cred.UserName ?? "antigravity" },
+                            { "userName", cred.UserName ?? (isUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER) },
                             { "persist", (int)cred.Persist },
                             { "blobBase64", Convert.ToBase64String(blob) },
                             { "lastWrittenUtc", lastWrittenIso }
@@ -250,15 +332,22 @@ namespace AgyAccountTool
             {
                 { "ok", true },
                 { "found", false },
-                { "target", preferredTarget }
+                { "slot", isUnified ? "unified" : "legacy" },
+                { "unified", isUnified },
+                { "target", canonical }
             };
         }
 
-        // Cockpit-aligned read_desktop_credential: prefer Windows Credential Manager,
-        // fall back to ~/.gemini/jetski-standalone-oauth-token when Keyring has no entry.
-        private static Dictionary<string, object> ReadCredentialInternal(string preferredTarget)
+        private static Dictionary<string, object> ReadSystemCredentialInternal(string preferredTarget)
         {
-            Dictionary<string, object> sysCred = ReadSystemCredentialInternal(preferredTarget);
+            return ReadSystemCredentialExact(string.IsNullOrEmpty(preferredTarget) ? LEGACY_CRED_TARGET : preferredTarget);
+        }
+
+        private static Dictionary<string, object> ReadSlotCredential(string geminiDir, bool unified)
+        {
+            string baseTarget = unified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET;
+            string defaultUser = unified ? UNIFIED_CRED_USER : LEGACY_CRED_USER;
+            Dictionary<string, object> sysCred = ReadSystemCredentialExact(baseTarget);
             if (Convert.ToBoolean(sysCred["found"]))
             {
                 return sysCred;
@@ -266,7 +355,7 @@ namespace AgyAccountTool
 
             try
             {
-                string fallbackPath = GetDesktopFallbackPath(GetGeminiDir(null));
+                string fallbackPath = GetDesktopFallbackPath(geminiDir, unified);
                 if (File.Exists(fallbackPath))
                 {
                     byte[] raw = File.ReadAllBytes(fallbackPath);
@@ -280,9 +369,11 @@ namespace AgyAccountTool
                         {
                             { "ok", true },
                             { "found", true },
-                            { "source", "desktop_fallback" },
-                            { "target", string.IsNullOrEmpty(preferredTarget) ? "gemini:antigravity" : preferredTarget },
-                            { "userName", "antigravity" },
+                            { "source", unified ? "desktop_fallback_unified" : "desktop_fallback" },
+                            { "slot", unified ? "unified" : "legacy" },
+                            { "unified", unified },
+                            { "target", baseTarget },
+                            { "userName", defaultUser },
                             { "persist", CRED_PERSIST_LOCAL_MACHINE },
                             { "blobBase64", Convert.ToBase64String(cleanBytes) },
                             { "lastWrittenUtc", mtimeIso }
@@ -293,6 +384,68 @@ namespace AgyAccountTool
             catch { }
 
             return sysCred;
+        }
+
+        // Antigravity 2.43+ slottedTokenStorage-aligned read:
+        // - "auto" / empty: check ~/.gemini/antigravity-unified-session first to pick active slot, then fall back to the other slot.
+        // - explicit "gemini:antigravity-unified": read unified slot only.
+        // - explicit "gemini:antigravity": read legacy slot first; if absent and unified flag is present, fall back to unified slot.
+        private static Dictionary<string, object> ReadCredentialInternal(string preferredTarget)
+        {
+            string geminiDir = GetGeminiDir(null);
+            bool unifiedFlag = IsUnifiedFlagPresent(geminiDir);
+            string req = (preferredTarget ?? "").Trim();
+
+            if (string.Equals(req, "auto", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(req))
+            {
+                Dictionary<string, object> primary = ReadSlotCredential(geminiDir, unifiedFlag);
+                if (Convert.ToBoolean(primary["found"]))
+                {
+                    primary["unifiedFlagPresent"] = unifiedFlag;
+                    return primary;
+                }
+                Dictionary<string, object> secondary = ReadSlotCredential(geminiDir, !unifiedFlag);
+                if (Convert.ToBoolean(secondary["found"]))
+                {
+                    secondary["unifiedFlagPresent"] = unifiedFlag;
+                    return secondary;
+                }
+                primary["unifiedFlagPresent"] = unifiedFlag;
+                return primary;
+            }
+
+            if (IsUnifiedTargetName(req, null))
+            {
+                Dictionary<string, object> uni = ReadSlotCredential(geminiDir, true);
+                uni["unifiedFlagPresent"] = unifiedFlag;
+                return uni;
+            }
+
+            if (string.Equals(req, LEGACY_CRED_TARGET, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(req, "LegacyGeneric:target=" + LEGACY_CRED_TARGET, StringComparison.OrdinalIgnoreCase))
+            {
+                Dictionary<string, object> leg = ReadSlotCredential(geminiDir, false);
+                if (Convert.ToBoolean(leg["found"]))
+                {
+                    leg["unifiedFlagPresent"] = unifiedFlag;
+                    return leg;
+                }
+                if (unifiedFlag)
+                {
+                    Dictionary<string, object> uniFallback = ReadSlotCredential(geminiDir, true);
+                    if (Convert.ToBoolean(uniFallback["found"]))
+                    {
+                        uniFallback["unifiedFlagPresent"] = unifiedFlag;
+                        return uniFallback;
+                    }
+                }
+                leg["unifiedFlagPresent"] = unifiedFlag;
+                return leg;
+            }
+
+            Dictionary<string, object> custom = ReadSystemCredentialExact(req);
+            custom["unifiedFlagPresent"] = unifiedFlag;
+            return custom;
         }
 
         private static string FormatWindowsCredWriteError(int win32Error)
@@ -352,12 +505,45 @@ namespace AgyAccountTool
             }
         }
 
+        private static bool DeleteCredentialForSlot(bool unified)
+        {
+            string baseTarget = unified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET;
+            bool any = false;
+            string[] names = new string[] { baseTarget, "LegacyGeneric:target=" + baseTarget };
+            foreach (string name in names)
+            {
+                if (CredDelete(name, CRED_TYPE_GENERIC, 0))
+                {
+                    any = true;
+                }
+            }
+            return any;
+        }
+
         private static bool DeleteCredentialInternal(string target)
         {
             bool any = false;
-            string[] names = string.IsNullOrEmpty(target)
-                ? new string[] { "gemini:antigravity", "LegacyGeneric:target=gemini:antigravity" }
-                : new string[] { target, "gemini:antigravity", "LegacyGeneric:target=gemini:antigravity" };
+            List<string> names = new List<string>();
+            if (string.IsNullOrEmpty(target))
+            {
+                names.Add(LEGACY_CRED_TARGET);
+                names.Add("LegacyGeneric:target=" + LEGACY_CRED_TARGET);
+                names.Add(UNIFIED_CRED_TARGET);
+                names.Add("LegacyGeneric:target=" + UNIFIED_CRED_TARGET);
+            }
+            else
+            {
+                names.Add(target);
+                string legacyPrefix = "LegacyGeneric:target=";
+                if (target.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    names.Add(target.Substring(legacyPrefix.Length));
+                }
+                else
+                {
+                    names.Add(legacyPrefix + target);
+                }
+            }
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string name in names)
             {
@@ -715,14 +901,23 @@ namespace AgyAccountTool
         private static Dictionary<string, object> CaptureLiveHostSnapshot(string roamingDir, string geminiDir)
         {
             Dictionary<string, object> snap = new Dictionary<string, object>();
-            snap["credential"] = ReadSystemCredentialInternal("gemini:antigravity");
-            snap["desktopFallback"] = CaptureFileSnapshot(GetDesktopFallbackPath(geminiDir));
+            snap["unifiedFlagPresent"] = IsUnifiedFlagPresent(geminiDir);
+            snap["credential"] = ReadSystemCredentialExact(LEGACY_CRED_TARGET);
+            snap["unifiedCredential"] = ReadSystemCredentialExact(UNIFIED_CRED_TARGET);
+            snap["desktopFallback"] = CaptureFileSnapshot(GetDesktopFallbackPath(geminiDir, false));
+            snap["unifiedDesktopFallback"] = CaptureFileSnapshot(GetDesktopFallbackPath(geminiDir, true));
 
-            string cliSessionPath = GetInitializedCliSessionPath(geminiDir);
+            string cliSessionPath = GetInitializedCliSessionPath(geminiDir, false);
             if (!string.IsNullOrEmpty(cliSessionPath))
             {
                 snap["cliSessionPath"] = cliSessionPath;
                 snap["cliSession"] = CaptureFileSnapshot(cliSessionPath);
+            }
+            string unifiedCliSessionPath = GetInitializedCliSessionPath(geminiDir, true);
+            if (!string.IsNullOrEmpty(unifiedCliSessionPath))
+            {
+                snap["unifiedCliSessionPath"] = unifiedCliSessionPath;
+                snap["unifiedCliSession"] = CaptureFileSnapshot(unifiedCliSessionPath);
             }
             return snap;
         }
@@ -751,34 +946,115 @@ namespace AgyAccountTool
         private static void RestoreSnapshot(string roamingDir, string geminiDir, Dictionary<string, object> snap)
         {
             if (snap == null) return;
+            bool hasDualSlotSnap = snap.ContainsKey("unifiedFlagPresent") || snap.ContainsKey("unifiedCredential");
+            bool wantUnifiedFlag = snap.ContainsKey("unifiedFlagPresent") && Convert.ToBoolean(snap["unifiedFlagPresent"]);
+
+            // Step 1: Restore credential blobs & fallback files for both slots BEFORE toggling unified flag
             object credObj;
             if (snap.TryGetValue("credential", out credObj))
             {
                 Dictionary<string, object> cred = credObj as Dictionary<string, object>;
                 if (cred != null && Convert.ToBoolean(cred["found"]))
                 {
-                    string target = GetString(cred, "target", "gemini:antigravity");
-                    string userName = GetString(cred, "userName", "antigravity");
+                    string target = GetString(cred, "target", LEGACY_CRED_TARGET);
+                    string userName = GetString(cred, "userName", LEGACY_CRED_USER);
                     int persist = GetInt(cred, "persist", CRED_PERSIST_LOCAL_MACHINE);
                     string b64 = GetString(cred, "blobBase64", "");
                     string ignoreErr;
                     WriteCredentialInternal(target, userName, persist, Convert.FromBase64String(b64), out ignoreErr);
                 }
+                else if (hasDualSlotSnap && wantUnifiedFlag)
+                {
+                    DeleteCredentialForSlot(false);
+                }
+            }
+
+            object unifiedCredObj;
+            if (snap.TryGetValue("unifiedCredential", out unifiedCredObj))
+            {
+                Dictionary<string, object> ucred = unifiedCredObj as Dictionary<string, object>;
+                if (ucred != null && Convert.ToBoolean(ucred["found"]))
+                {
+                    string target = GetString(ucred, "target", UNIFIED_CRED_TARGET);
+                    string userName = GetString(ucred, "userName", UNIFIED_CRED_USER);
+                    int persist = GetInt(ucred, "persist", CRED_PERSIST_LOCAL_MACHINE);
+                    string b64 = GetString(ucred, "blobBase64", "");
+                    string ignoreErr;
+                    WriteCredentialInternal(target, userName, persist, Convert.FromBase64String(b64), out ignoreErr);
+                }
+                else if (hasDualSlotSnap && !wantUnifiedFlag)
+                {
+                    DeleteCredentialForSlot(true);
+                }
+            }
+            else if (!hasDualSlotSnap)
+            {
+                // Legacy single-slot backup: clear unified slot so Antigravity reads the restored legacy slot
+                DeleteCredentialForSlot(true);
             }
 
             object fallbackSnap;
             if (snap.TryGetValue("desktopFallback", out fallbackSnap))
             {
-                try { RestoreFileSnapshot(GetDesktopFallbackPath(geminiDir), fallbackSnap); } catch { }
+                try { RestoreFileSnapshot(GetDesktopFallbackPath(geminiDir, false), fallbackSnap); } catch { }
+            }
+            object unifiedFallbackSnap;
+            if (snap.TryGetValue("unifiedDesktopFallback", out unifiedFallbackSnap))
+            {
+                try { RestoreFileSnapshot(GetDesktopFallbackPath(geminiDir, true), unifiedFallbackSnap); } catch { }
+            }
+            else if (!hasDualSlotSnap)
+            {
+                try
+                {
+                    string uniFb = GetDesktopFallbackPath(geminiDir, true);
+                    if (File.Exists(uniFb)) File.Delete(uniFb);
+                }
+                catch { }
             }
 
             object cliSnap;
             if (snap.TryGetValue("cliSession", out cliSnap))
             {
-                string cliPath = GetString(snap, "cliSessionPath", null) ?? GetInitializedCliSessionPath(geminiDir);
+                string cliPath = GetString(snap, "cliSessionPath", null) ?? GetInitializedCliSessionPath(geminiDir, false);
                 if (!string.IsNullOrEmpty(cliPath))
                 {
                     try { RestoreFileSnapshot(cliPath, cliSnap); } catch { }
+                }
+            }
+            object unifiedCliSnap;
+            if (snap.TryGetValue("unifiedCliSession", out unifiedCliSnap))
+            {
+                string uCliPath = GetString(snap, "unifiedCliSessionPath", null) ?? GetInitializedCliSessionPath(geminiDir, true);
+                if (!string.IsNullOrEmpty(uCliPath))
+                {
+                    try { RestoreFileSnapshot(uCliPath, unifiedCliSnap); } catch { }
+                }
+            }
+            else if (!hasDualSlotSnap)
+            {
+                string uCliPath = GetInitializedCliSessionPath(geminiDir, true);
+                if (!string.IsNullOrEmpty(uCliPath))
+                {
+                    try { if (File.Exists(uCliPath)) File.Delete(uCliPath); } catch { }
+                }
+            }
+
+            // Step 2: Switch unified session flag atomically after slot payloads are in place
+            SetUnifiedFlag(geminiDir, wantUnifiedFlag);
+
+            // Step 3: Clean inactive slot cred if it didn't exist in snapshot
+            if (hasDualSlotSnap)
+            {
+                if (wantUnifiedFlag)
+                {
+                    Dictionary<string, object> legC = snap.ContainsKey("credential") ? (snap["credential"] as Dictionary<string, object>) : null;
+                    if (legC == null || !Convert.ToBoolean(legC["found"])) DeleteCredentialForSlot(false);
+                }
+                else
+                {
+                    Dictionary<string, object> uniC = snap.ContainsKey("unifiedCredential") ? (snap["unifiedCredential"] as Dictionary<string, object>) : null;
+                    if (uniC == null || !Convert.ToBoolean(uniC["found"])) DeleteCredentialForSlot(true);
                 }
             }
 
@@ -971,16 +1247,24 @@ namespace AgyAccountTool
                 }
 
                 UpdateTxFile(txPath, tx, "applying", null);
-                string fallbackPath = GetDesktopFallbackPath(geminiDir);
-                string cliSessionPath = GetInitializedCliSessionPath(geminiDir);
+                string legacyFallbackPath = GetDesktopFallbackPath(geminiDir, false);
+                string unifiedFallbackPath = GetDesktopFallbackPath(geminiDir, true);
+                string legacyCliSessionPath = GetInitializedCliSessionPath(geminiDir, false);
+                string unifiedCliSessionPath = GetInitializedCliSessionPath(geminiDir, true);
 
                 if (mode == "oauth_new")
                 {
-                    DeleteCredentialInternal("gemini:antigravity");
-                    try { if (File.Exists(fallbackPath)) File.Delete(fallbackPath); } catch { }
-                    if (!string.IsNullOrEmpty(cliSessionPath))
+                    DeleteCredentialInternal(null);
+                    SetUnifiedFlag(geminiDir, false);
+                    try { if (File.Exists(legacyFallbackPath)) File.Delete(legacyFallbackPath); } catch { }
+                    try { if (File.Exists(unifiedFallbackPath)) File.Delete(unifiedFallbackPath); } catch { }
+                    if (!string.IsNullOrEmpty(legacyCliSessionPath))
                     {
-                        try { if (File.Exists(cliSessionPath)) File.Delete(cliSessionPath); } catch { }
+                        try { if (File.Exists(legacyCliSessionPath)) File.Delete(legacyCliSessionPath); } catch { }
+                    }
+                    if (!string.IsNullOrEmpty(unifiedCliSessionPath))
+                    {
+                        try { if (File.Exists(unifiedCliSessionPath)) File.Delete(unifiedCliSessionPath); } catch { }
                     }
                 }
                 else if (mode == "rollback")
@@ -1013,8 +1297,8 @@ namespace AgyAccountTool
                         throw new Exception("Invalid decrypted switch payload");
                     }
 
-                    string credTarget = GetString(payload, "credTarget", "gemini:antigravity");
-                    string credUserName = GetString(payload, "credUserName", "antigravity");
+                    string credTarget = GetString(payload, "credTarget", LEGACY_CRED_TARGET);
+                    string credUserName = GetString(payload, "credUserName", LEGACY_CRED_USER);
                     int credPersist = GetInt(payload, "credPersist", CRED_PERSIST_LOCAL_MACHINE);
                     string credJson = GetString(payload, "credJson", "");
                     if (string.IsNullOrEmpty(credJson))
@@ -1022,29 +1306,37 @@ namespace AgyAccountTool
                         throw new Exception("Target credential JSON is empty");
                     }
 
+                    bool payloadUnifiedFlag = payload.ContainsKey("unified") && payload["unified"] != null && Convert.ToBoolean(payload["unified"]);
+                    bool targetUnified = payloadUnifiedFlag || IsUnifiedTargetName(credTarget, credUserName) || IsUnifiedCredJson(ser, credJson);
+                    string effectiveTarget = targetUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET;
+                    string effectiveUser = targetUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER;
+                    string activeFallbackPath = targetUnified ? unifiedFallbackPath : legacyFallbackPath;
+                    string inactiveFallbackPath = targetUnified ? legacyFallbackPath : unifiedFallbackPath;
+                    string activeCliPath = targetUnified ? unifiedCliSessionPath : legacyCliSessionPath;
+                    string inactiveCliPath = targetUnified ? legacyCliSessionPath : unifiedCliSessionPath;
+
                     byte[] credBlob = new UTF8Encoding(false).GetBytes(credJson);
                     string writeErr;
-                    bool written = WriteCredentialInternal(credTarget, credUserName, credPersist, credBlob, out writeErr);
+                    bool written = WriteCredentialInternal(effectiveTarget, effectiveUser, credPersist, credBlob, out writeErr);
                     if (!written)
                     {
                         throw new Exception(writeErr ?? ("CredWriteW failed: Win32=" + Marshal.GetLastWin32Error()));
                     }
 
                     // Read-back verification against Windows Credential Manager to guarantee persistence
-                    Dictionary<string, object> verify = ReadSystemCredentialInternal(credTarget);
+                    Dictionary<string, object> verify = ReadSystemCredentialExact(effectiveTarget);
                     string verifyB64 = GetString(verify, "blobBase64", "");
                     if (!Convert.ToBoolean(verify["found"]) || verifyB64 != Convert.ToBase64String(credBlob))
                     {
                         throw new Exception("Credential read-back verification mismatch");
                     }
                     tx["verifiedCredBytes"] = credBlob.Length;
+                    tx["targetSlot"] = targetUnified ? "unified" : "legacy";
 
-                    // Cockpit-aligned dual-write #1: ~/.gemini/jetski-standalone-oauth-token
-                    // Standalone 2.13+ compositeTokenStorage falls back to this file on Keyring timeout;
-                    // writing the exact same payload prevents resurrecting a previous account.
+                    // Dual-write #1: active slot desktop fallback (~/.gemini/jetski-standalone-oauth-token[-unified])
                     try
                     {
-                        AtomicWriteUtf8(fallbackPath, credJson);
+                        AtomicWriteUtf8(activeFallbackPath, credJson);
                         tx["desktopFallbackSynced"] = true;
                     }
                     catch (Exception fbEx)
@@ -1052,19 +1344,29 @@ namespace AgyAccountTool
                         throw new Exception("Desktop fallback sync failed (please retry switch): " + fbEx.Message);
                     }
 
-                    // Cockpit-aligned dual-write #2: ~/.gemini/antigravity-cli/antigravity-oauth-token
-                    // Only written when the agy CLI directory is already initialized; never touches ~/.gemini/oauth_creds.json.
-                    if (!string.IsNullOrEmpty(cliSessionPath))
+                    // Dual-write #2: active slot CLI session (~/.gemini/antigravity-cli/antigravity-oauth-token[-unified])
+                    if (!string.IsNullOrEmpty(activeCliPath))
                     {
                         try
                         {
-                            AtomicWriteUtf8(cliSessionPath, credJson);
+                            AtomicWriteUtf8(activeCliPath, credJson);
                             tx["cliSessionSynced"] = true;
                         }
                         catch (Exception cliEx)
                         {
                             throw new Exception("ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED: agy: " + cliEx.Message);
                         }
+                    }
+
+                    // Atomically flip ~/.gemini/antigravity-unified-session flag AFTER target slot is verified,
+                    // then clean the inactive slot so Antigravity 2.43+ slottedTokenStorage loads the exact target slot.
+                    SetUnifiedFlag(geminiDir, targetUnified);
+                    tx["unifiedFlagSynced"] = true;
+                    DeleteCredentialForSlot(!targetUnified);
+                    try { if (File.Exists(inactiveFallbackPath)) File.Delete(inactiveFallbackPath); } catch { }
+                    if (!string.IsNullOrEmpty(inactiveCliPath))
+                    {
+                        try { if (File.Exists(inactiveCliPath)) File.Delete(inactiveCliPath); } catch { }
                     }
 
                     // Cockpit-aligned minimalism: NEVER delete credential-user-scope or mutate app_storage.json
@@ -1154,8 +1456,10 @@ namespace AgyAccountTool
                     catch { }
                 }
 
-                string fallbackPath = GetDesktopFallbackPath(geminiDir);
-                string cliSessionPath = GetInitializedCliSessionPath(geminiDir);
+                string legacyFallbackPath = GetDesktopFallbackPath(geminiDir, false);
+                string unifiedFallbackPath = GetDesktopFallbackPath(geminiDir, true);
+                string legacyCliSessionPath = GetInitializedCliSessionPath(geminiDir, false);
+                string unifiedCliSessionPath = GetInitializedCliSessionPath(geminiDir, true);
 
                 if (mode == "rollback")
                 {
@@ -1187,8 +1491,8 @@ namespace AgyAccountTool
                         throw new Exception("Invalid decrypted switch payload");
                     }
 
-                    string credTarget = GetString(payload, "credTarget", "gemini:antigravity");
-                    string credUserName = GetString(payload, "credUserName", "antigravity");
+                    string credTarget = GetString(payload, "credTarget", LEGACY_CRED_TARGET);
+                    string credUserName = GetString(payload, "credUserName", LEGACY_CRED_USER);
                     int credPersist = GetInt(payload, "credPersist", CRED_PERSIST_LOCAL_MACHINE);
                     string credJson = GetString(payload, "credJson", "");
                     if (string.IsNullOrEmpty(credJson))
@@ -1217,29 +1521,48 @@ namespace AgyAccountTool
                         }
                     }
 
+                    bool payloadUnifiedFlag = payload.ContainsKey("unified") && payload["unified"] != null && Convert.ToBoolean(payload["unified"]);
+                    bool targetUnified = payloadUnifiedFlag || IsUnifiedTargetName(credTarget, credUserName) || IsUnifiedCredJson(ser, credJson);
+                    string effectiveTarget = targetUnified ? UNIFIED_CRED_TARGET : LEGACY_CRED_TARGET;
+                    string effectiveUser = targetUnified ? UNIFIED_CRED_USER : LEGACY_CRED_USER;
+                    string activeFallbackPath = targetUnified ? unifiedFallbackPath : legacyFallbackPath;
+                    string inactiveFallbackPath = targetUnified ? legacyFallbackPath : unifiedFallbackPath;
+                    string activeCliPath = targetUnified ? unifiedCliSessionPath : legacyCliSessionPath;
+                    string inactiveCliPath = targetUnified ? legacyCliSessionPath : unifiedCliSessionPath;
+
                     byte[] credBlob = new UTF8Encoding(false).GetBytes(credJson);
                     string writeErr;
-                    bool written = WriteCredentialInternal(credTarget, credUserName, credPersist, credBlob, out writeErr);
+                    bool written = WriteCredentialInternal(effectiveTarget, effectiveUser, credPersist, credBlob, out writeErr);
                     if (!written)
                     {
                         throw new Exception(writeErr ?? ("CredWriteW failed: Win32=" + Marshal.GetLastWin32Error()));
                     }
 
-                    Dictionary<string, object> verify = ReadSystemCredentialInternal(credTarget);
+                    Dictionary<string, object> verify = ReadSystemCredentialExact(effectiveTarget);
                     string verifyB64 = GetString(verify, "blobBase64", "");
                     if (!Convert.ToBoolean(verify["found"]) || verifyB64 != Convert.ToBase64String(credBlob))
                     {
                         throw new Exception("Credential read-back verification mismatch");
                     }
                     tx["verifiedCredBytes"] = credBlob.Length;
+                    tx["targetSlot"] = targetUnified ? "unified" : "legacy";
 
-                    AtomicWriteUtf8(fallbackPath, credJson);
+                    AtomicWriteUtf8(activeFallbackPath, credJson);
                     tx["desktopFallbackSynced"] = true;
 
-                    if (!string.IsNullOrEmpty(cliSessionPath))
+                    if (!string.IsNullOrEmpty(activeCliPath))
                     {
-                        AtomicWriteUtf8(cliSessionPath, credJson);
+                        AtomicWriteUtf8(activeCliPath, credJson);
                         tx["cliSessionSynced"] = true;
+                    }
+
+                    SetUnifiedFlag(geminiDir, targetUnified);
+                    tx["unifiedFlagSynced"] = true;
+                    DeleteCredentialForSlot(!targetUnified);
+                    try { if (File.Exists(inactiveFallbackPath)) File.Delete(inactiveFallbackPath); } catch { }
+                    if (!string.IsNullOrEmpty(inactiveCliPath))
+                    {
+                        try { if (File.Exists(inactiveCliPath)) File.Delete(inactiveCliPath); } catch { }
                     }
                 }
 

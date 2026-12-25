@@ -7,14 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteJson, atomicWriteText } from './paths.mjs';
-import {
-  buildHostI18nRestoreExpr,
-  buildHostI18nSelfContainedScript,
-  clearHostI18nCache,
-  HOST_I18N_VERSION,
-  MIN_OFFICIAL_I18N_APP_VERSION,
-  OFFICIAL_I18N_META_FILENAME,
-} from './host_i18n.mjs';
 import { detectWindowsHostEnv, resolveWindowsHostDirs } from './wsl_bridge.mjs';
 import { getDevToolsActivePortCandidates } from './platform_caps.mjs';
 import {
@@ -51,7 +43,7 @@ function loadRawFs() {
 
 const { fs, fsp } = loadRawFs();
 
-export const NATIVE_HUD_VERSION = '2.7.0';
+export const NATIVE_HUD_VERSION = '2.8.0';
 export const NATIVE_HUD_HEARTBEAT_TTL_MS = 14_000;
 export const HOST_WALLPAPER_STYLE_ID = 'agy-monitor-cdp-theme';
 export const HOST_COMPOSER_STYLE_ID = 'agy-monitor-composer-style';
@@ -674,7 +666,6 @@ function clearWallpaperBase64Cache() {
 
 export function clearHudInjectorCaches() {
   clearWallpaperBase64Cache();
-  clearHostI18nCache();
   cachedGuidePath = '';
   cachedGuideMtime = -1;
   cachedGuideSize = -1;
@@ -5812,7 +5803,19 @@ ${getEmbeddedAmbientEngineSource()}
         liteMode: Boolean(d.liteMode),
         running: d.agentState === 'running',
         isLight: host.getAttribute('data-theme') === 'light',
-        lang: /^zh(?:-|$)/i.test(String(d.hostLanguage || 'zh-CN')) ? 'zh-CN' : 'en'
+        lang: (function () {
+        var liveLoc = '';
+        try {
+          liveLoc =
+            (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) ||
+            (typeof window !== 'undefined' && window.chrome && window.chrome.i18n && typeof window.chrome.i18n.getUILanguage === 'function'
+              ? window.chrome.i18n.getUILanguage()
+              : '') ||
+            '';
+        } catch (e) {}
+        var eff = String(liveLoc || d.hostLanguage || (typeof navigator !== 'undefined' ? navigator.language : '') || 'zh-CN').trim();
+        return /^zh(?:[-_]|$)/i.test(eff) ? 'zh-CN' : 'en';
+      })(),
       };
       if (typeof d.ambientEffect === 'string') upd.ambientEffect = d.ambientEffect;
       if (typeof d.ambientIntensity === 'number') upd.ambientIntensity = d.ambientIntensity;
@@ -5984,16 +5987,12 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   const USER_PREFS_FILE = path.join(PLUGIN_DATA_DIR, 'user_prefs.json');
   const ACTIVE_VIEW_FILE = path.join(PLUGIN_DATA_DIR, 'hud_active_view.json');
   const STATUS_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_status.json');
-  const OFFICIAL_I18N_META_FILE = path.join(PLUGIN_DATA_DIR, ${JSON.stringify(OFFICIAL_I18N_META_FILENAME)});
   const LIVE_RENDERER_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_renderer.js');
   const LIVE_WALLPAPER_ENGINE_FILE = path.join(PLUGIN_DATA_DIR, 'native_wallpaper_engine.js');
   const LIVE_WALLPAPER_CSS_FILE = path.join(PLUGIN_DATA_DIR, 'native_wallpaper.css');
   const LIVE_COMPOSER_CSS_FILE = path.join(PLUGIN_DATA_DIR, 'native_composer_style.css');
   const PENDING_COMPOSER_DRAFT_FILE = path.join(PLUGIN_DATA_DIR, 'pending_composer_draft.json');
-  const LIVE_HOST_I18N_FILE = path.join(PLUGIN_DATA_DIR, 'native_host_i18n.js');
   const GUIDE_DATA_URI_FILE = path.join(PLUGIN_DATA_DIR, 'native_hud_guide.txt');
-  const HOST_I18N_VER = ${JSON.stringify(HOST_I18N_VERSION)};
-  const MIN_OFFICIAL_I18N_VER = ${JSON.stringify(MIN_OFFICIAL_I18N_APP_VERSION)};
 
   function isPluginInstalled() {
     if (process.env.AGY_MONITOR_ALLOW_UNINSTALLED_HOOK === '1') return true;
@@ -6067,227 +6066,19 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     return false;
   }
 
-  // ---- Official Built-in Language Pack Detection (zero-extraction, auto-fallback to legacy DOM) ----
-  const SAFE_LOCALE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
-  const PSEUDO_LOCALE_SET = new Set(['en-XA']);
-
-  function parseSemverInline(raw) {
-    const m = /(\\d+)\\.(\\d+)(?:\\.(\\d+))?/.exec(String(raw || '').trim());
-    if (!m) return null;
-    return [Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0];
-  }
-
-  function compareSemverInline(a, b) {
-    const pa = parseSemverInline(a);
-    const pb = parseSemverInline(b);
-    if (!pa || !pb) return 0;
-    for (let i = 0; i < 3; i += 1) {
-      if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
-    }
-    return 0;
-  }
-
-  function normalizeLocaleCodeInline(raw) {
-    if (typeof raw !== 'string') return 'zh-CN';
-    const clean = raw.trim();
-    if (!clean || PSEUDO_LOCALE_SET.has(clean) || !SAFE_LOCALE_RE.test(clean)) return 'zh-CN';
-    return clean;
-  }
-
-  function resolveLsBinaryPathInline() {
-    if (typeof process.env.AGY_MONITOR_LS_PATH === 'string') {
-      return process.env.AGY_MONITOR_LS_PATH.trim();
-    }
-    const resDir = typeof process.resourcesPath === 'string' ? process.resourcesPath : '';
-    if (!resDir) return '';
-    const primary = path.join(resDir, 'bin', process.platform === 'win32' ? 'language_server.exe' : 'language_server');
-    const secondary = path.join(resDir, 'bin', process.platform === 'win32' ? 'language_server' : 'language_server.exe');
-    try { if (rawFs.existsSync(primary)) return primary; } catch {}
-    try { if (rawFs.existsSync(secondary)) return secondary; } catch {}
-    return '';
-  }
-
-  function scanLsEmbeddedLocalesInline(lsPath) {
-    let fd = -1;
+  function readOfficialHostLocaleInline() {
     try {
-      const st = rawFs.statSync(lsPath);
-      if (!st.isFile() || st.size < 64) return { supported: false, locales: [], mtimeMs: 0, size: 0 };
-      const chunkSize = Math.min(4 * 1024 * 1024, st.size);
-      const buf = Buffer.allocUnsafe(chunkSize);
-      const sig4 = Buffer.allocUnsafe(4);
-      const eocd = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
-      fd = rawFs.openSync(lsPath, 'r');
-      let pos = 0;
-      let best = [];
-      while (pos < st.size) {
-        const toRead = Math.min(buf.length, st.size - pos);
-        const n = rawFs.readSync(fd, buf, 0, toRead, pos);
-        if (n <= 0) break;
-        const view = n === buf.length ? buf : buf.subarray(0, n);
-        let idx = 0;
-        while ((idx = view.indexOf(eocd, idx)) >= 0) {
-          if (idx + 22 <= n) {
-            const entries = view.readUInt16LE(idx + 10);
-            const cdSize = view.readUInt32LE(idx + 12);
-            const cdOff = view.readUInt32LE(idx + 16);
-            const zipStart = pos + idx - cdSize - cdOff;
-            if (
-              entries > 0 &&
-              entries <= 50000 &&
-              cdSize >= 46 &&
-              cdSize <= 32 * 1024 * 1024 &&
-              zipStart >= 0 &&
-              zipStart + cdOff + cdSize <= st.size
-            ) {
-              const sr = rawFs.readSync(fd, sig4, 0, 4, zipStart);
-              if (sr === 4 && sig4[0] === 0x50 && sig4[1] === 0x4b && (sig4[2] === 0x03 || sig4[2] === 0x05)) {
-                const cd = Buffer.allocUnsafe(cdSize);
-                if (rawFs.readSync(fd, cd, 0, cdSize, zipStart + cdOff) === cdSize) {
-                  let o = 0;
-                  let hasMainJs = false;
-                  const found = new Set();
-                  for (let i = 0; i < entries && o + 46 <= cdSize; i += 1) {
-                    if (cd.readUInt32LE(o) !== 0x02014b50) break;
-                    const nLen = cd.readUInt16LE(o + 28);
-                    const eLen = cd.readUInt16LE(o + 30);
-                    const cLen = cd.readUInt16LE(o + 32);
-                    if (o + 46 + nLen > cdSize) break;
-                    const name = cd.toString('utf8', o + 46, o + 46 + nLen);
-                    if (name === 'main.js') {
-                      hasMainJs = true;
-                    } else {
-                      const m = /^i18n\\/([A-Za-z0-9_-]+)\\.json$/.exec(name);
-                      if (m && SAFE_LOCALE_RE.test(m[1]) && !PSEUDO_LOCALE_SET.has(m[1])) {
-                        found.add(m[1]);
-                      }
-                    }
-                    o += 46 + nLen + eLen + cLen;
-                  }
-                  if (hasMainJs && found.has('en') && found.has('zh-CN') && found.size >= best.length) {
-                    best = Array.from(found);
-                  }
-                }
-              }
-            }
-          }
-          idx += 4;
-        }
-        if (pos + n >= st.size) break;
-        pos += Math.max(1, n - 21);
-      }
-      return {
-        supported: best.length >= 2,
-        locales: best,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-      };
+      const userData =
+        electronMod && electronMod.app && typeof electronMod.app.getPath === 'function'
+          ? electronMod.app.getPath('userData')
+          : '';
+      if (!userData) return '';
+      const raw = readJsonSafe(path.join(userData, 'app_storage.json'), null);
+      const loc = raw && typeof raw['agy.locale'] === 'string' ? raw['agy.locale'].trim() : '';
+      return loc && loc.toLowerCase() !== 'auto' ? loc : '';
     } catch {
-      return { supported: false, locales: [], mtimeMs: 0, size: 0 };
-    } finally {
-      if (fd >= 0) {
-        try { rawFs.closeSync(fd); } catch {}
-      }
+      return '';
     }
-  }
-
-  let cachedOfficialPackKey = '';
-  let cachedOfficialPack = { supported: false, locales: [], localeSet: new Set() };
-
-  function detectOfficialI18nPack(appVer) {
-    if (appVer && parseSemverInline(appVer) && compareSemverInline(appVer, MIN_OFFICIAL_I18N_VER) < 0) {
-      return { supported: false, locales: [], localeSet: new Set() };
-    }
-    const lsPath = resolveLsBinaryPathInline();
-    if (!lsPath) {
-      return { supported: false, locales: [], localeSet: new Set() };
-    }
-    let st = null;
-    try {
-      st = rawFs.statSync(lsPath);
-      if (!st.isFile()) return { supported: false, locales: [], localeSet: new Set() };
-    } catch {
-      return { supported: false, locales: [], localeSet: new Set() };
-    }
-    const key = lsPath + '|' + st.mtimeMs + '|' + st.size + '|' + String(appVer || '');
-    if (key === cachedOfficialPackKey) {
-      return cachedOfficialPack;
-    }
-    const diskMeta = readJsonSafe(OFFICIAL_I18N_META_FILE, null);
-    let locales = null;
-    let supported = false;
-    if (
-      diskMeta &&
-      diskMeta.lsPath === lsPath &&
-      Number(diskMeta.mtimeMs) === st.mtimeMs &&
-      Number(diskMeta.size) === st.size &&
-      Array.isArray(diskMeta.locales)
-    ) {
-      locales = diskMeta.locales.filter((c) => typeof c === 'string' && SAFE_LOCALE_RE.test(c) && !PSEUDO_LOCALE_SET.has(c));
-      supported = Boolean(diskMeta.supported && locales.includes('en') && locales.includes('zh-CN'));
-    } else {
-      const scan = scanLsEmbeddedLocalesInline(lsPath);
-      locales = scan.locales;
-      supported = Boolean(scan.supported && locales.includes('en') && locales.includes('zh-CN'));
-      atomicWriteJsonSafe(OFFICIAL_I18N_META_FILE, {
-        version: 1,
-        lsPath,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-        appVersion: String(appVer || ''),
-        supported,
-        locales,
-        scannedAtMs: Date.now(),
-      });
-    }
-    cachedOfficialPackKey = key;
-    cachedOfficialPack = {
-      supported,
-      locales: supported ? locales : [],
-      localeSet: new Set(supported ? locales : []),
-    };
-    return cachedOfficialPack;
-  }
-
-  function buildOfficialLocaleSyncExpr(locale) {
-    const locJson = JSON.stringify(locale);
-    return (
-      '(() => {' +
-      ' try {' +
-      '   var loc = ' + locJson + ';' +
-      '   var rtl = /^(ar|ckb|dv|he|iw|fa|nqo|ps|sd|ug|ur|yi|.*[-_](Adlm|Arab|Hebr|Nkoo|Rohg|Thaa))(?!.*[-_](Latn|Cyrl)($|-|_))($|-|_)/i.test(loc);' +
-      '   window.__agyOfficialLocale = loc;' +
-      '   if (document.documentElement) {' +
-      '     document.documentElement.lang = loc;' +
-      '     document.documentElement.dir = rtl ? "rtl" : "ltr";' +
-      '   }' +
-      '   var patchI18n = function(obj) {' +
-      '     if (!obj || typeof obj !== "object") return obj;' +
-      '     try { obj.getUILanguage = function() { return window.__agyOfficialLocale || loc; }; } catch (e) {}' +
-      '     return obj;' +
-      '   };' +
-      '   window.chrome = window.chrome || {};' +
-      '   if (window.chrome.i18n) patchI18n(window.chrome.i18n);' +
-      '   if (!window.__agyOfficialLocaleHooked) {' +
-      '     window.__agyOfficialLocaleHooked = true;' +
-      '     var curI18n = window.chrome.i18n;' +
-      '     try {' +
-      '       Object.defineProperty(window.chrome, "i18n", {' +
-      '         configurable: true,' +
-      '         enumerable: true,' +
-      '         get: function() { return curI18n; },' +
-      '         set: function(v) {' +
-      '           curI18n = patchI18n(v);' +
-      '           if (document.documentElement && window.__agyOfficialLocale) {' +
-      '             document.documentElement.lang = window.__agyOfficialLocale;' +
-      '           }' +
-      '         }' +
-      '       });' +
-      '     } catch (e) {}' +
-      '   }' +
-      '   return true;' +
-      ' } catch (e) { return false; }' +
-      '})()'
-    );
   }
 
   const startupPrefs = readJsonSafe(USER_PREFS_FILE, {}) || {};
@@ -6371,16 +6162,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       }
     }
   } catch {}
-
-  const startupOfficialPack = detectOfficialI18nPack(hostAppVersion);
-  const startupDesiredLocale = normalizeLocaleCodeInline(startupPrefs.language);
-  let activeOfficialI18n = Boolean(
-    !startupAntiBan &&
-    startupOfficialPack.supported &&
-    startupOfficialPack.localeSet.has(startupDesiredLocale),
-  );
-  let activeOfficialLocale = activeOfficialI18n ? startupDesiredLocale : '';
-  let officialI18nInterceptorInstalled = false;
 
   let cachedRendererSrc = '';
   let cachedRendererTag = '';
@@ -6508,27 +6289,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     }
   }
 
-  let cachedHostI18nSrc = '';
-  let cachedHostI18nTag = '';
-  function getHostI18nInfo() {
-    try {
-      if (!fs.existsSync(LIVE_HOST_I18N_FILE)) {
-        cachedHostI18nSrc = '';
-        cachedHostI18nTag = '';
-        return { src: '', tag: '' };
-      }
-      const st = fs.statSync(LIVE_HOST_I18N_FILE);
-      const tag = st.mtimeMs + ':' + st.size;
-      if (tag !== cachedHostI18nTag) {
-        cachedHostI18nSrc = st.size > 0 ? fs.readFileSync(LIVE_HOST_I18N_FILE, 'utf8') : '';
-        cachedHostI18nTag = tag;
-      }
-      return { src: cachedHostI18nSrc, tag: cachedHostI18nTag };
-    } catch {
-      return { src: '', tag: '' };
-    }
-  }
-
   function isHubWebContents(wc) {
     if (!wc || typeof wc.isDestroyed !== 'function' || wc.isDestroyed()) return false;
     try {
@@ -6572,10 +6332,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   const wcAppliedCssTag = new WeakMap();
   const wcAppliedWpEngineTag = new WeakMap();
   const wcOwnedWallpaper = new WeakSet();
-  const wcAppliedI18nTag = new WeakMap();
-  const wcOwnedI18n = new WeakSet();
-  const wcAppliedOfficialLocale = new WeakMap();
-  const wcOfficialReloadAt = new WeakMap();
   let lastViewSig = '';
   let lastStatusWriteAt = 0;
   let syncInFlight = false;
@@ -6584,7 +6340,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   let lastValidPrefs = {};
 
   function buildPayload() {
-    const officialPack = detectOfficialI18nPack(hostAppVersion);
     if (!isPluginInstalled()) {
       return {
         installed: false,
@@ -6592,10 +6347,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         payload: null,
         hostThemeMode: 'backdrop',
         wantNativeWallpaper: false,
-        wantLegacyHostI18n: false,
-        officialPack,
-        officialI18nActive: false,
-        officialI18nLocale: '',
       };
     }
     const rawThemes = readJsonSafe(THEMES_FILE, null);
@@ -6616,16 +6367,9 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         payload: null,
         hostThemeMode: 'backdrop',
         wantNativeWallpaper: false,
-        wantLegacyHostI18n: false,
-        officialPack,
-        officialI18nActive: false,
-        officialI18nLocale: '',
       };
     }
-    const desiredLocale = normalizeLocaleCodeInline(prefs.language);
-    const officialI18nActive = Boolean(officialPack.supported && officialPack.localeSet.has(desiredLocale));
-    const officialI18nLocale = officialI18nActive ? desiredLocale : '';
-    const wantLegacyHostI18n = !officialI18nActive && desiredLocale === 'zh-CN';
+    const officialHostLocale = readOfficialHostLocaleInline();
     const hudEnabled = themes.hudEnabled === true;
     const mode = themes.hudInjectionMode || 'asar';
     const wantNative = hudEnabled && mode !== 'uia';
@@ -6688,7 +6432,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           : Boolean(ambientScopeConsole && ambientScopeHostWindow && ambientScopeComposer);
       const ambientComposerDecor = ambientScopeFullscreen ? true : ambientScopeComposer;
       const ambientInteractive = themes.ambientInteractive !== false;
-      const hostLanguage = desiredLocale;
+      const hostLanguage = officialHostLocale;
       payload = {
         activeConvId: telemetry.activeConvId || '',
         percent: Number(telemetry.percent) || 0,
@@ -6736,57 +6480,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       payload,
       hostThemeMode,
       wantNativeWallpaper,
-      wantLegacyHostI18n,
-      officialPack,
-      officialI18nActive,
-      officialI18nLocale,
     };
-  }
-
-  function installOfficialI18nInterceptor() {
-    if (officialI18nInterceptorInstalled) return;
-    try {
-      const ses = electronMod && electronMod.session && electronMod.session.defaultSession;
-      if (!ses || !ses.webRequest || typeof ses.webRequest.onBeforeRequest !== 'function') return;
-      officialI18nInterceptorInstalled = true;
-      ses.webRequest.onBeforeRequest(
-        {
-          urls: [
-            'https://127.0.0.1:*/*i18n/*.json*',
-            'https://localhost:*/*i18n/*.json*',
-            'http://127.0.0.1:*/*i18n/*.json*',
-            'http://localhost:*/*i18n/*.json*',
-          ],
-        },
-        (details, callback) => {
-          try {
-            if (!activeOfficialI18n || !activeOfficialLocale) {
-              return callback({});
-            }
-            if (
-              typeof details.webContentsId === 'number' &&
-              details.webContentsId > 0 &&
-              electronMod &&
-              electronMod.webContents &&
-              typeof electronMod.webContents.fromId === 'function'
-            ) {
-              const reqWc = electronMod.webContents.fromId(details.webContentsId);
-              if (reqWc && !isHubWebContents(reqWc)) {
-                return callback({});
-              }
-            }
-            const u = new URL(details.url);
-            const m = /^(.*\\/i18n\\/)([A-Za-z0-9_-]+)\\.json$/.exec(u.pathname);
-            if (!m) return callback({});
-            if (m[2] === activeOfficialLocale) return callback({});
-            const redirectURL = u.origin + m[1] + encodeURIComponent(activeOfficialLocale) + '.json' + u.search;
-            return callback({ redirectURL });
-          } catch {
-            return callback({});
-          }
-        },
-      );
-    } catch {}
   }
 
   async function syncAllContents(forceStatus) {
@@ -6802,13 +6496,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         payload,
         hostThemeMode,
         wantNativeWallpaper,
-        wantLegacyHostI18n,
-        officialPack,
-        officialI18nActive,
-        officialI18nLocale,
       } = buildPayload();
-      activeOfficialI18n = officialI18nActive;
-      activeOfficialLocale = officialI18nLocale;
       const rendererInfo = wantNative ? getRendererInfo() : { src: '', tag: '' };
       const rendererSrc = rendererInfo.src;
       const guideUri = wantNative ? getGuideDataUri() : '';
@@ -6824,11 +6512,9 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       const wpEngine = wantNativeWallpaper ? getWallpaperEngineInfo() : { src: '', tag: '' };
       const wpEngineSrc = wpEngine.src;
       const wpCss = wantNativeWallpaper ? getWallpaperCssInfo() : { cssText: '', cssTag: '' };
-      const hostI18n = wantLegacyHostI18n ? getHostI18nInfo() : { src: '', tag: '' };
       const nowLoop = Date.now();
       let mountedCount = 0;
       let wallpaperCount = 0;
-      let i18nCount = 0;
       let focusedConvId = '';
       let latestPatch = null;
 
@@ -6970,100 +6656,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
             wcOwnedWallpaper.delete(wc);
           }
 
-          // 3. Host UI Localization (Official Language Pack preferred, automatic fallback to legacy DOM engine)
-          if (officialI18nActive && officialI18nLocale) {
-            if (wcOwnedI18n.has(wc)) {
-              await wc
-                .executeJavaScript(
-                  ${JSON.stringify(buildHostI18nRestoreExpr())},
-                  false,
-                )
-                .catch(() => {});
-              wcAppliedI18nTag.delete(wc);
-              wcOwnedI18n.delete(wc);
-            }
-            const prevAppliedLoc = wcAppliedOfficialLocale.get(wc);
-            if (prevAppliedLoc && prevAppliedLoc !== officialI18nLocale) {
-              wcAppliedOfficialLocale.set(wc, officialI18nLocale);
-              const lastReload = wcOfficialReloadAt.get(wc) || 0;
-              if (nowLoop - lastReload >= 800) {
-                wcOfficialReloadAt.set(wc, nowLoop);
-                try {
-                  if (typeof wc.reloadIgnoringCache === 'function') {
-                    wc.reloadIgnoringCache();
-                  } else if (typeof wc.reload === 'function') {
-                    wc.reload();
-                  }
-                } catch {}
-              }
-            } else {
-              if (!prevAppliedLoc) {
-                wcAppliedOfficialLocale.set(wc, officialI18nLocale);
-              }
-              if (!prevAppliedLoc || probeDue) {
-                await wc
-                  .executeJavaScript(buildOfficialLocaleSyncExpr(officialI18nLocale), false)
-                  .catch(() => false);
-              }
-            }
-            i18nCount += 1;
-          } else {
-            if (wcAppliedOfficialLocale.has(wc)) {
-              const prevLoc = wcAppliedOfficialLocale.get(wc);
-              wcAppliedOfficialLocale.delete(wc);
-              if (prevLoc && prevLoc !== 'en' && !wantLegacyHostI18n) {
-                const lastReload = wcOfficialReloadAt.get(wc) || 0;
-                if (nowLoop - lastReload >= 800) {
-                  wcOfficialReloadAt.set(wc, nowLoop);
-                  try {
-                    if (typeof wc.reloadIgnoringCache === 'function') {
-                      wc.reloadIgnoringCache();
-                    } else if (typeof wc.reload === 'function') {
-                      wc.reload();
-                    }
-                  } catch {}
-                }
-              }
-            }
-            if (wantLegacyHostI18n && hostI18n.src) {
-              let needI18nApply = wcAppliedI18nTag.get(wc) !== hostI18n.tag;
-              if (!needI18nApply && probeDue) {
-                const i18nAlive = await wc
-                  .executeJavaScript(
-                    'Boolean(window.__agyHostI18nApplied && window.__agyMonitorHostI18n && window.__agyMonitorHostI18n.version === ' +
-                      JSON.stringify(HOST_I18N_VER) +
-                      ' && window.__agyMonitorHostI18n.isApplied())',
-                    false,
-                  )
-                  .catch(() => false);
-                if (!i18nAlive) needI18nApply = true;
-              }
-              if (needI18nApply) {
-                const i18nExpr =
-                  '(() => {' +
-                  ' try { (0, eval)(' + JSON.stringify(hostI18n.src) + '); } catch (e) { return false; }' +
-                  ' return Boolean(window.__agyHostI18nApplied);' +
-                  '})()';
-                const applied = await wc.executeJavaScript(i18nExpr, false).catch(() => false);
-                if (applied) {
-                  wcAppliedI18nTag.set(wc, hostI18n.tag);
-                  wcOwnedI18n.add(wc);
-                  i18nCount += 1;
-                }
-              } else {
-                i18nCount += 1;
-              }
-            } else if (!installed || wcOwnedI18n.has(wc) || forceStatus) {
-              await wc
-                .executeJavaScript(
-                  ${JSON.stringify(buildHostI18nRestoreExpr())},
-                  false,
-                )
-                .catch(() => {});
-              wcAppliedI18nTag.delete(wc);
-              wcOwnedI18n.delete(wc);
-            }
-          }
           if (probeDue) wcLastProbeAt.set(wc, nowLoop);
         } catch {}
       }
@@ -7092,17 +6684,9 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
           pid: process.pid,
           mountedCount,
           wallpaperCount,
-          i18nCount,
           activeConvId: focusedConvId,
           wantNative,
           wantNativeWallpaper,
-          wantHostI18n: Boolean(officialI18nActive || wantLegacyHostI18n),
-          officialI18nCapable: true,
-          officialI18nSupported: Boolean(officialPack && officialPack.supported),
-          officialI18nActive: Boolean(officialI18nActive),
-          officialI18nLocale: officialI18nActive ? officialI18nLocale : '',
-          officialI18nLocalesCount: officialPack && Array.isArray(officialPack.locales) ? officialPack.locales.length : 0,
-          i18nMode: officialI18nActive ? 'official' : (wantLegacyHostI18n ? 'legacy' : 'off'),
           hostSlimActive: Boolean(startupHostSlim.enabled),
           hostSlimStartupKey: STARTUP_HOST_SLIM_KEY || 'off',
           updatedAtMs: now,
@@ -7120,12 +6704,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
   function attachWebContents(wc) {
     if (!wc || trackedContents.has(wc)) return;
     trackedContents.add(wc);
-    const onDomReady = () => {
-      if (activeOfficialI18n && activeOfficialLocale && isHubWebContents(wc)) {
-        wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
-        void wc.executeJavaScript(buildOfficialLocaleSyncExpr(activeOfficialLocale), false).catch(() => {});
-      }
-    };
     const onLoad = () => {
       wcHudMounted.delete(wc);
       wcAppliedRendererTag.delete(wc);
@@ -7134,16 +6712,11 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
       wcLastProbeAt.delete(wc);
       wcAppliedCssTag.delete(wc);
       wcAppliedWpEngineTag.delete(wc);
-      wcAppliedI18nTag.delete(wc);
       if (isHubWebContents(wc)) {
-        if (activeOfficialI18n && activeOfficialLocale) {
-          wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
-        }
         void syncAllContents(true);
       }
     };
     try {
-      wc.on('dom-ready', onDomReady);
       wc.on('did-finish-load', onLoad);
       wc.on('did-navigate-in-page', onLoad);
       wc.once('destroyed', () => {
@@ -7156,16 +6729,9 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
         wcAppliedCssTag.delete(wc);
         wcAppliedWpEngineTag.delete(wc);
         wcOwnedWallpaper.delete(wc);
-        wcAppliedI18nTag.delete(wc);
-        wcOwnedI18n.delete(wc);
-        wcAppliedOfficialLocale.delete(wc);
-        wcOfficialReloadAt.delete(wc);
       });
     } catch {}
     if (isHubWebContents(wc)) {
-      if (activeOfficialI18n && activeOfficialLocale) {
-        wcAppliedOfficialLocale.set(wc, activeOfficialLocale);
-      }
       void syncAllContents(true);
     }
   }
@@ -7260,7 +6826,6 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
     const { app, webContents } = electronMod;
     app.on('web-contents-created', (_ev, wc) => attachWebContents(wc));
     app.whenReady().then(() => {
-      installOfficialI18nInterceptor();
       try {
         if (webContents && typeof webContents.getAllWebContents === 'function') {
           for (const wc of webContents.getAllWebContents()) {
@@ -7283,8 +6848,7 @@ if (globalThis.__AGY_MONITOR_HUD_MAIN_INSTALLED__) {
               n === 'user_prefs.json' ||
               n === 'native_hud_renderer.js' ||
               n === 'native_wallpaper.css' ||
-              n === 'native_wallpaper_engine.js' ||
-              n === 'native_host_i18n.js'
+              n === 'native_wallpaper_engine.js'
             ) {
               scheduleSync();
             }
@@ -8177,7 +7741,8 @@ export async function stageLiveHudAssets(paths, themes = null, options = {}) {
   const liteMode = Boolean(options?.liteMode ?? themes?.liteMode);
   const rendererFile = paths.nativeHudRendererFile || path.join(paths.pluginDataDir, 'native_hud_renderer.js');
   const wpEngineFile = paths.nativeWallpaperEngineFile || path.join(paths.pluginDataDir, 'native_wallpaper_engine.js');
-  const hostI18nFile = paths.nativeHostI18nFile || path.join(paths.pluginDataDir, 'native_host_i18n.js');
+  const staleHostI18nFile = path.join(paths.pluginDataDir, 'native_host_i18n.js');
+  const staleOfficialI18nMetaFile = path.join(paths.pluginDataDir, 'official_i18n_meta.json');
   const guideFile = paths.nativeHudGuideFile || path.join(paths.pluginDataDir, 'native_hud_guide.txt');
 
   let writtenFiles = 0;
@@ -8193,11 +7758,9 @@ export async function stageLiveHudAssets(paths, themes = null, options = {}) {
   }));
   if (eRes.written) writtenFiles += 1;
 
-  const hostI18nSrc = buildHostI18nSelfContainedScript();
-  const iRes = await writeTextIfChanged(hostI18nFile, hostI18nSrc, { sig: sha256Text(hostI18nSrc) }).catch(() => ({
-    written: false,
-  }));
-  if (iRes.written) writtenFiles += 1;
+  // Clean up obsolete host-i18n staging artifacts from previous versions
+  await fsp.rm(staleHostI18nFile, { force: true }).catch(() => {});
+  await fsp.rm(staleOfficialI18nMetaFile, { force: true }).catch(() => {});
 
   const guideSrcPath = paths?.assetsDir ? path.join(paths.assetsDir, 'open_console_guide.jpg') : '';
   if (guideSrcPath) {

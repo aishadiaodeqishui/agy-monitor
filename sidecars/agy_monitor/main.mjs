@@ -65,12 +65,7 @@ import {
   resolveExportFileById,
   saveImportUploadChunk,
 } from './backend/session_transfer.mjs';
-import {
-  inspectOfficialHostI18nSupport,
-  isValidHostLocaleCode,
-  LEGACY_HOST_LANGUAGES,
-  VALID_HOST_LANGUAGES,
-} from './backend/host_i18n.mjs';
+import { readAntigravityOfficialLocale } from './backend/host_locale.mjs';
 import { resolveEffectiveProxySpec } from './backend/proxy_manager.mjs';
 import {
   benchmarkClashAiGroup,
@@ -188,7 +183,6 @@ const BUILTIN_WP_ID_SET = new Set(BUILTIN_WALLPAPERS.map((wp) => wp.id));
 const ALLOWED_WINDOW_CAPS = new Set([256000, 512000, 1000000]);
 const VALID_SCOPES = new Set(['global', 'current']);
 const VALID_RANGES = new Set(['today', '7d', '30d']);
-const VALID_LANGUAGES = VALID_HOST_LANGUAGES;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_THUMB_UPLOAD_BYTES = 2 * 1024 * 1024;
 
@@ -1300,6 +1294,7 @@ export function createMonitorHandlers({
   const resolvedPaths = paths || resolvePaths();
   const store = storage || createStorage(resolvedPaths);
   const cdp = cdpBridge || createCdpThemeBridge(resolvedPaths);
+  const getOfficialLocaleInfo = () => readAntigravityOfficialLocale(resolvedPaths);
   const isQuotaEnabledFn = async () => {
     try {
       const prefs = await store.getPrefs();
@@ -1700,21 +1695,29 @@ export function createMonitorHandlers({
       sessionProgress,
     );
 
+    const officialLocale = getOfficialLocaleInfo();
     const readConfigStamp = async () => {
       try {
         const [tSt, pSt] = await Promise.all([
           resolvedPaths?.themesFile ? fs.stat(resolvedPaths.themesFile).catch(() => null) : null,
           resolvedPaths?.userPrefsFile ? fs.stat(resolvedPaths.userPrefsFile).catch(() => null) : null,
         ]);
-        return `${Math.round(tSt?.mtimeMs || 0)}:${tSt?.size || 0}|${Math.round(pSt?.mtimeMs || 0)}:${pSt?.size || 0}`;
+        return `${Math.round(tSt?.mtimeMs || 0)}:${tSt?.size || 0}|${Math.round(pSt?.mtimeMs || 0)}:${pSt?.size || 0}|${officialLocale.stamp}`;
       } catch {
-        return '';
+        return officialLocale.stamp || '';
       }
     };
     const configStamp = await readConfigStamp();
 
     if (data.etag && String(data.etag) === etag) {
-      return { unchanged: true, etag, configStamp };
+      return {
+        unchanged: true,
+        etag,
+        configStamp,
+        hostLocale: officialLocale.hostLocale,
+        uiLanguage: officialLocale.uiLanguage,
+        languageSource: officialLocale.source,
+      };
     }
 
     const observedModels =
@@ -1731,6 +1734,9 @@ export function createMonitorHandlers({
       unchanged: false,
       etag,
       configStamp,
+      hostLocale: officialLocale.hostLocale,
+      uiLanguage: officialLocale.uiLanguage,
+      languageSource: officialLocale.source,
       followLatest: !isExplicitConvId,
       activeConvId: telemetry.activeConvId,
       contextPie: telemetry.contextPie,
@@ -2021,7 +2027,6 @@ export function createMonitorHandlers({
         backdropEnabled: Boolean(curThemes.backdropEnabled),
         hudEnabled: curThemes.hudEnabled === true,
         quotaQueryEnabled: curPrefs.quotaQueryEnabled !== false,
-        language: curPrefs.language,
         accountsAutoSwitchEnabled: curAutoSwitchEnabled,
         chatUxBoost: Boolean(curPrefs.boost?.chatUxBoost === true),
         savedAtMs: Date.now(),
@@ -2039,9 +2044,6 @@ export function createMonitorHandlers({
     };
     if (typeof savedTargetProfile?.quotaQueryEnabled === 'boolean') {
       prefsPatch.quotaQueryEnabled = savedTargetProfile.quotaQueryEnabled;
-    }
-    if (!policy.blockHostInject && isValidHostLocaleCode(savedTargetProfile?.language)) {
-      prefsPatch.language = savedTargetProfile.language;
     }
     const curBoostNorm = normalizeBoostConfig(curPrefs.boost);
     if (policy.blockHostInject && curBoostNorm.chatUxBoost) {
@@ -2113,10 +2115,11 @@ export function createMonitorHandlers({
 
     const liteMode = Boolean(updatedPrefs.liteMode);
     const themesWithLite = { ...themes, liteMode };
+    const officialLocale = getOfficialLocaleInfo();
     if (policy.blockHostInject) {
       await stageLiveWallpaperCss(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
       await cdp
-        .sync(themesWithLite, { hostLanguage: 'en', liteMode, antiBanBlockHostInject: true })
+        .sync(themesWithLite, { hostLanguage: officialLocale.uiLanguage, liteMode, antiBanBlockHostInject: true })
         .catch(() => {});
       asarRestore = await restoreStockAsar(resolvedPaths).catch((err) => ({
         ok: false,
@@ -2130,9 +2133,7 @@ export function createMonitorHandlers({
     } else {
       const wantsNativeAsar = Boolean(
         savedTargetProfile &&
-          (themes.hostThemeMode === 'inject' ||
-            themes.hudInjectionMode === 'asar' ||
-            updatedPrefs.language !== 'en'),
+          (themes.hostThemeMode === 'inject' || themes.hudInjectionMode === 'asar'),
       );
       const wantsCdpOrNative = Boolean(
         savedTargetProfile &&
@@ -2153,7 +2154,7 @@ export function createMonitorHandlers({
       }
       if (wantsCdpOrNative) {
         await cdp
-          .sync(themesWithLite, { hostLanguage: updatedPrefs.language, liteMode })
+          .sync(themesWithLite, { hostLanguage: officialLocale.uiLanguage, liteMode })
           .catch(() => {});
       }
       if (savedTargetProfile || policy.blockActiveQuotaRpc) {
@@ -2203,7 +2204,9 @@ export function createMonitorHandlers({
         ...normalizeBoostConfig(updatedPrefs.boost),
         ...(policy.blockHostInject ? { chatUxBoost: false } : {}),
       },
-      language: updatedPrefs.language,
+      language: officialLocale.uiLanguage,
+      hostLocale: officialLocale.hostLocale,
+      languageSource: officialLocale.source,
       quotaQueryEnabled,
       quotaCompliance,
       themeState: {
@@ -2255,7 +2258,7 @@ export function createMonitorHandlers({
     const stageFn = hudInjectorModule?.stageLiveHudAssets || stageLiveHudAssets;
     await stageFn(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
     const cdpStatus = await cdp
-      .sync(themesWithLite, { hostLanguage: updatedPrefs.language, liteMode })
+      .sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
       .catch(() => cdp.getStatus(themesWithLite));
     void hud.refreshFromDb?.();
     return {
@@ -3013,34 +3016,12 @@ export function createMonitorHandlers({
             statusLine: inspectOfficialStatusLine(resolvedPaths),
           };
 
-    const buildHostI18nStatus = (nativeHudState, currentLanguage = 'zh-CN') => {
-      const official = inspectOfficialHostI18nSupport({
-        paths: resolvedPaths,
-        asarPath: nativeHudState?.asarPath || '',
-        appVersion: nativeHudState?.appVersion || '',
-      });
-      const hb = nativeHudState?.heartbeat || readNativeHudHeartbeat(resolvedPaths);
-      const nativeOfficialLive = Boolean(hb?.hookAlive && hb?.officialI18nCapable);
-      const engine = !official.supported
-        ? 'legacy'
-        : nativeOfficialLive
-          ? 'official_live'
-          : 'official_pending_restart';
-      return {
-        ...official,
-        engine,
-        nativeOfficialLive,
-        activeLocale: currentLanguage || 'zh-CN',
-        hookVersion: hb?.version || '',
-        asarState: nativeHudState?.state || '',
-      };
-    };
-
-    const hostI18n = buildHostI18nStatus(nativeHud, prefs.language);
+    const officialLocale = getOfficialLocaleInfo();
 
     return {
-      language: prefs.language,
-      hostI18n,
+      language: officialLocale.uiLanguage,
+      hostLocale: officialLocale.hostLocale,
+      languageSource: officialLocale.source,
       windowCap: prefs.windowCap,
       activePromptId: prefs.activePromptId,
       quotaQueryEnabled,
@@ -3829,7 +3810,7 @@ export function createMonitorHandlers({
           !nativeHud.heartbeat?.wallpaperAlive) ||
         (themes.hudEnabled === true && themes.hudInjectionMode !== 'uia'));
     const cdpStatus = wantCdp
-      ? await cdp.sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
+      ? await cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
       : cdp.getStatus(themesWithLite);
     return {
       ok: true,
@@ -3930,7 +3911,7 @@ export function createMonitorHandlers({
         themes: themesWithLite,
       });
       const cdpStatus = await cdp
-        .sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
+        .sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
         .catch(() => cdp.getStatus(themesWithLite));
       void hud.refreshFromDb();
       const nativeHud = actionResult.status || (await inspectNativeHudState(resolvedPaths));
@@ -3953,7 +3934,7 @@ export function createMonitorHandlers({
     if (action === 'restore') {
       actionResult = await restoreStockAsar(resolvedPaths);
       const cdpStatus = await cdp
-        .sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
+        .sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
         .catch(() => cdp.getStatus(themesWithLite));
       void hud.refreshFromDb();
       const nativeHud = actionResult.status || (await inspectNativeHudState(resolvedPaths));
@@ -3976,7 +3957,7 @@ export function createMonitorHandlers({
         await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
       }
       const cdpStatus = await cdp
-        .sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
+        .sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
         .catch(() => cdp.getStatus(themesWithLite));
       const nativeHud = await inspectNativeHudState(resolvedPaths);
       const backdropStatus = await syncCompanionForHud(nativeHud);
@@ -4080,7 +4061,7 @@ export function createMonitorHandlers({
 
     const [result, cdpStatus, nativeHud] = await Promise.all([
       handleCompanion(),
-      cdp.sync(themesWithLite, { hostLanguage: prefs.language, liteMode }),
+      cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }),
       nativeHudResult?.status ? Promise.resolve(nativeHudResult.status) : inspectNativeHudState(resolvedPaths),
     ]);
     void hud.refreshFromDb();
@@ -4145,7 +4126,7 @@ export function createMonitorHandlers({
 
       const [cdpStatus, nativeHud] = await Promise.all([
         cdp
-          .sync(themesWithLite, { hostLanguage: prefs.language, liteMode })
+          .sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode })
           .catch(() => cdp.getStatus(themesWithLite)),
         inspectNativeHudState(resolvedPaths).catch(() => null),
       ]);
@@ -4200,7 +4181,7 @@ export function createMonitorHandlers({
       const liteMode = Boolean(prefs?.liteMode);
       const themesWithLite = { ...saved.themes, liteMode };
       await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-      void cdp.sync(themesWithLite, { hostLanguage: prefs?.language, liteMode }).catch(() => {});
+      void cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }).catch(() => {});
       return { ok: true, style: saved.style, created: saved.created, themeState: saved.themes };
     } catch (err) {
       return errorResponse(ResponseCtor, mapStorageErrorStatus(err), err);
@@ -4218,7 +4199,7 @@ export function createMonitorHandlers({
       const liteMode = Boolean(prefs?.liteMode);
       const themesWithLite = { ...res.themes, liteMode };
       await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-      void cdp.sync(themesWithLite, { hostLanguage: prefs?.language, liteMode }).catch(() => {});
+      void cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }).catch(() => {});
       return { ok: true, id: res.id, themeState: res.themes };
     } catch (err) {
       return errorResponse(ResponseCtor, mapStorageErrorStatus(err), err);
@@ -4310,7 +4291,7 @@ export function createMonitorHandlers({
     if (themes) {
       const liteMode = Boolean(prefs?.liteMode);
       const themesWithLite = { ...themes, liteMode };
-      void cdp.sync(themesWithLite, { hostLanguage: prefs?.language, liteMode }).catch(() => {});
+      void cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }).catch(() => {});
     }
     const cdpStatus = themes ? cdp.getStatus(themes) : null;
     const autoFillReady = Boolean(
@@ -4366,7 +4347,7 @@ export function createMonitorHandlers({
       const liteMode = Boolean(prefs?.liteMode);
       const themesWithLite = { ...saved.themes, liteMode };
       await stageLiveWallpaperCss(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-      void cdp.sync(themesWithLite, { hostLanguage: prefs?.language, liteMode }).catch(() => {});
+      void cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }).catch(() => {});
       return { ok: true, wallpaper: saved.wallpaper, themeState: saved.themes };
     } catch (err) {
       return errorResponse(ResponseCtor, mapStorageErrorStatus(err), err);
@@ -4384,87 +4365,11 @@ export function createMonitorHandlers({
       const liteMode = Boolean(prefs?.liteMode);
       const themesWithLite = { ...res.themes, liteMode };
       await stageLiveWallpaperCss(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-      void cdp.sync(themesWithLite, { hostLanguage: prefs?.language, liteMode }).catch(() => {});
+      void cdp.sync(themesWithLite, { hostLanguage: getOfficialLocaleInfo().uiLanguage, liteMode }).catch(() => {});
       return { ok: true, themeState: res.themes };
     } catch (err) {
       return errorResponse(ResponseCtor, mapStorageErrorStatus(err), err);
     }
-  });
-
-  register('POST', '/api/language', async (data = {}) => {
-    const hostPolicy = await getAntiBanPolicyFn();
-    if (hostPolicy.blockHostInject) {
-      return antiBanBlock('主窗口语言切换注入', hostPolicy);
-    }
-    const language = typeof data.language === 'string' ? data.language.trim() : '';
-    let nativeHudState = await inspectNativeHudState(resolvedPaths).catch(() => null);
-    const officialInfo = inspectOfficialHostI18nSupport({
-      paths: resolvedPaths,
-      asarPath: nativeHudState?.asarPath || '',
-      appVersion: nativeHudState?.appVersion || '',
-    });
-
-    if (officialInfo.supported) {
-      const allowedOfficial = new Set(officialInfo.locales);
-      if (!allowedOfficial.has(language)) {
-        return errorResponse(
-          ResponseCtor,
-          400,
-          `不支持的官方语言代码「${language || '(空)'}」，当前客户端支持：${officialInfo.locales.join(', ')}`,
-        );
-      }
-    } else if (!LEGACY_HOST_LANGUAGES.has(language)) {
-      return errorResponse(
-        ResponseCtor,
-        400,
-        '当前 Antigravity 版本未检测到官方语言包，旧版兼容模式仅支持 zh-CN 或 en',
-      );
-    }
-
-    const updatedPrefs = await store.updatePrefs({ language });
-    const themes = await store.getThemes();
-    const liteMode = Boolean(updatedPrefs?.liteMode);
-    const themesWithLite = { ...themes, liteMode };
-    await stageLiveHudAssets(resolvedPaths, themesWithLite, { liteMode }).catch(() => {});
-
-    if (
-      officialInfo.supported &&
-      nativeHudState &&
-      nativeHudState.supported &&
-      nativeHudState.asarExists &&
-      (nativeHudState.state === 'stock' || nativeHudState.state === 'outdated') &&
-      themes.hudAutoReinject !== false
-    ) {
-      const inst = await installNativeHud(resolvedPaths, { liteMode, themes: themesWithLite }).catch(() => null);
-      if (inst?.status) {
-        nativeHudState = inst.status;
-      }
-    }
-
-    const hb = nativeHudState?.heartbeat || readNativeHudHeartbeat(resolvedPaths);
-    const nativeOfficialLive = Boolean(officialInfo.supported && hb?.hookAlive && hb?.officialI18nCapable);
-    const cdpStatus = nativeOfficialLive
-      ? await cdp
-          .syncHostLanguage('en', themesWithLite, { liteMode })
-          .catch(() => cdp.getStatus(themesWithLite))
-      : await cdp
-          .syncHostLanguage(language, themesWithLite, { liteMode })
-          .catch(() => cdp.getStatus(themesWithLite));
-
-    const hostI18n = {
-      ...officialInfo,
-      engine: !officialInfo.supported
-        ? 'legacy'
-        : nativeOfficialLive
-          ? 'official_live'
-          : 'official_pending_restart',
-      nativeOfficialLive,
-      activeLocale: language,
-      hookVersion: hb?.version || '',
-      asarState: nativeHudState?.state || '',
-    };
-
-    return { ok: true, language, hostI18n, cdp: cdpStatus, nativeHud: hb };
   });
 
   register('GET', '/api/update/status', async (data = {}) => {
@@ -5215,7 +5120,7 @@ export async function startSidecarServer({
     const liteMode = Boolean(prefs?.liteMode);
     return {
       themes: { ...themes, liteMode },
-      hostLanguage: isValidHostLocaleCode(prefs?.language) ? prefs.language.trim() : 'zh-CN',
+      hostLanguage: readAntigravityOfficialLocale(paths).uiLanguage,
       liteMode,
     };
   };
@@ -5474,14 +5379,13 @@ export async function startSidecarServer({
           themes.activeWallpaperId &&
           (themes.hostThemeMode === 'inject' || !themes.hostThemeMode),
       );
-      const wantHostI18n = prefs.language !== 'en';
 
-      if (!wantNativeHud && !wantNativeWallpaper && !wantHostI18n) {
+      if (!wantNativeHud && !wantNativeWallpaper) {
         return;
       }
       await stageLiveHudAssets(paths, themesWithLite, { liteMode }).catch(() => {});
 
-      if (autoReinject && ((wantNativeHud && mode === 'asar') || wantNativeWallpaper || wantHostI18n)) {
+      if (autoReinject && ((wantNativeHud && mode === 'asar') || wantNativeWallpaper)) {
         const st = await inspectNativeHudState(paths).catch(() => null);
         if (st && st.supported && st.asarExists && (st.state === 'stock' || st.state === 'outdated')) {
           const now = Date.now();
@@ -5500,7 +5404,11 @@ export async function startSidecarServer({
         wantNativeWallpaper && autoReinject && !hb.wallpaperAlive && !cdpBridge.getStatus(themesWithLite).styleApplied;
       if (needHudHotInject || needWpHotInject) {
         await cdpBridge
-          .sync(themesWithLite, { hostLanguage: prefs.language, liteMode, keepConnectedPort: true })
+          .sync(themesWithLite, {
+            hostLanguage: readAntigravityOfficialLocale(paths).uiLanguage,
+            liteMode,
+            keepConnectedPort: true,
+          })
           .catch(() => {});
         if (needHudHotInject) {
           await hudPublisher.refreshFromDb().catch(() => {});
@@ -5572,7 +5480,10 @@ export async function startSidecarServer({
       }
       await ensureNativeHudHealthy();
       if (!abPolicy.blockHostInject) {
-        await cdpBridge.sync(themesWithLite, { hostLanguage: prefs.language, liteMode, probeForLang: true });
+        await cdpBridge.sync(themesWithLite, {
+          hostLanguage: readAntigravityOfficialLocale(paths).uiLanguage,
+          liteMode,
+        });
       }
       await hudPublisher.refreshFromDb();
       await ensureCompanionHealthy();

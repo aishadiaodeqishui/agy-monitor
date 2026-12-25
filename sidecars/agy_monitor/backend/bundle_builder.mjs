@@ -38,6 +38,7 @@ const I18N_EXPORTS = [
   'TRANSLATIONS',
   'HOST_UI_DICTIONARY',
   'normalizeLang',
+  'resolveFollowHostLanguage',
   'setLanguage',
   'getLanguage',
   'translateWithLang',
@@ -118,6 +119,7 @@ export async function buildFrontendBundle(frontendDir) {
       `    applyDomI18n,\n` +
       `    createTranslator,\n` +
       `    normalizeLang,\n` +
+      `    resolveFollowHostLanguage,\n` +
       `    setLanguage: setGlobalLanguage,\n` +
       `  } = __mods.i18n;\n` +
       `  const { createContextPie } = __mods.context_pie;\n` +

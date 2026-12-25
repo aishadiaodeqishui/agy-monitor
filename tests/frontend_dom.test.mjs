@@ -933,6 +933,124 @@ test('buildFrontendBundle compiles valid non-module classic script and mounts cl
   assert.equal(document.getElementById('activeConvName').textContent, 'VM Session');
 });
 
+test('AGY Console UI automatically follows Antigravity official hostLocale on load and live snapshot poll', async () => {
+  const { buildFrontendBundle } = await import(
+    pathToFileURL(path.join(ROOT, 'sidecars', 'agy_monitor', 'backend', 'bundle_builder.mjs')).href
+  );
+  const bundleCode = await buildFrontendBundle(FRONTEND_DIR);
+  const script = new vm.Script(bundleCode, { filename: 'bundle.js' });
+
+  const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+  const { document } = createMiniDom(html);
+  document.readyState = 'interactive';
+
+  let currentLocale = { hostLocale: 'en', uiLanguage: 'en', languageSource: 'antigravity_settings', stamp: 'en' };
+  let snapCount = 0;
+
+  const win = {
+    location: { search: '?token=tok-locale', pathname: '/' },
+    navigator: { language: 'zh-CN' },
+    sidecar: {
+      conversationId: 'conv-loc',
+      async fetch(url) {
+        if (url.startsWith('/api/preferences')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                language: currentLocale.uiLanguage,
+                hostLocale: currentLocale.hostLocale,
+                languageSource: currentLocale.languageSource,
+                windowCap: 512000,
+                prompts: [],
+                themeState: {},
+                availableModels: [],
+              };
+            },
+          };
+        }
+        snapCount += 1;
+        const body =
+          snapCount === 1
+            ? {
+                unchanged: false,
+                etag: 'loc-1',
+                configStamp: `1:1|1:1|${currentLocale.stamp}`,
+                hostLocale: currentLocale.hostLocale,
+                uiLanguage: currentLocale.uiLanguage,
+                languageSource: currentLocale.languageSource,
+                activeConvId: 'conv-loc',
+                contextPie: { windowCap: 512000, totalUsed: 0, percent: 0, segments: {} },
+                tokenUsage: { scope: 'global', range: '30d', totalTokens: 0, estimatedApiRefCostUsd: 0, models: [] },
+                sessionsHub: { active: [], unread: [], recent: [], favorites: [], allSelectable: [] },
+                runtimeTelemetry: { latestTokPerSec: 0, avgTokPerSec: 0, upstreamModelId: '', upstreamModelStatus: 'no_baseline' },
+                availableModels: [],
+              }
+            : {
+                unchanged: true,
+                etag: 'loc-1',
+                configStamp: `1:1|1:1|${currentLocale.stamp}`,
+                hostLocale: currentLocale.hostLocale,
+                uiLanguage: currentLocale.uiLanguage,
+                languageSource: currentLocale.languageSource,
+              };
+        return { ok: true, status: 200, async json() { return body; } };
+      },
+      onWorkspaceChange() { return () => {}; },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const sandbox = vm.createContext({
+    window: win,
+    document,
+    Headers,
+    URL,
+    URLSearchParams,
+    console,
+    performance,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    Map,
+    Set,
+  });
+  sandbox.globalThis = sandbox;
+  script.runInContext(sandbox);
+
+  const controller = win.__agyMonitorMount?.();
+  await controller?.readyPromise;
+
+  const generalTab = document.querySelector('[data-i18n="nav.general"]');
+  assert.equal(controller.state.language, 'en');
+  assert.equal(generalTab.textContent, 'General');
+
+  // Switch Antigravity official setting to zh-CN while polling (even with unchanged: true)
+  currentLocale = { hostLocale: 'zh-CN', uiLanguage: 'zh-CN', languageSource: 'antigravity_settings', stamp: 'zh-CN' };
+  await controller.refreshSnapshot();
+  assert.equal(controller.state.language, 'zh-CN');
+  assert.equal(generalTab.textContent, '通用');
+
+  // Switch Antigravity official setting to ja -> console UI falls back to English
+  currentLocale = { hostLocale: 'ja', uiLanguage: 'en', languageSource: 'antigravity_settings', stamp: 'ja' };
+  await controller.refreshSnapshot();
+  assert.equal(controller.state.language, 'en');
+  assert.equal(generalTab.textContent, 'General');
+
+  // Switch Antigravity official setting to Auto (hostLocale='') -> follows browser navigator.language ('zh-CN')
+  currentLocale = { hostLocale: '', uiLanguage: 'en', languageSource: 'system_auto', stamp: 'auto' };
+  await controller.refreshSnapshot();
+  assert.equal(controller.state.language, 'zh-CN');
+  assert.equal(generalTab.textContent, '通用');
+
+  controller?.destroy?.();
+});
+
 test('Other tab & quota master toggle: default ON, turning OFF stops all /api/quota calls and adapts general + accounts UI', async (t) => {
   const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
   const { document } = createMiniDom(html);
@@ -2021,22 +2139,20 @@ test('frontend DOM: Anti-Ban downgrade ToS confirmation modal, locked hover tool
 
   // 2. Hovering greyed-out locked elements pops up mini tooltip pointing to Other tab Anti-Ban level
   assert.equal(document.getElementById('otherProxyCard'), null, 'TUN-free proxy card must be removed');
+  assert.equal(document.querySelector('.theme-language-section'), null, 'Host language switcher must be removed');
   const lockTip = document.getElementById('antiBanLockTooltip');
   const lockTipText = document.getElementById('antiBanLockTooltipText');
-  const langSection = document.querySelector('.theme-language-section');
-  assert.equal(langSection.classList.contains('is-antiban-locked'), true);
-  assert.ok(langSection.getAttribute('data-antiban-lock-tip').includes('其他'));
-  document.dispatchEvent({ type: 'mouseover', target: langSection, clientX: 80, clientY: 120 });
+  const themeModeGroup = document.getElementById('hostThemeModeGroup');
+  const themeInjectBtn = document.querySelector('[data-host-mode="inject"]');
+  assert.equal(themeInjectBtn.disabled, true);
+  assert.ok(themeInjectBtn.getAttribute('data-antiban-lock-tip').includes('其他'));
+  document.dispatchEvent({ type: 'mouseover', target: themeInjectBtn, clientX: 80, clientY: 120 });
   assert.equal(lockTip.hidden, false);
   assert.ok(lockTipText.textContent.includes('其他'));
   document.dispatchEvent({ type: 'mousemove', target: document.getElementById('otherAntiBanCard'), clientX: 10, clientY: 10 });
   assert.equal(lockTip.hidden, true);
 
   // Also verify Theme tab disabled button triggers hover tooltip even when mousemove lands on parent container
-  const themeModeGroup = document.getElementById('hostThemeModeGroup');
-  const themeInjectBtn = document.querySelector('[data-host-mode="inject"]');
-  assert.equal(themeInjectBtn.disabled, true);
-  assert.ok(themeInjectBtn.getAttribute('data-antiban-lock-tip').includes('其他'));
   document.dispatchEvent({ type: 'mousemove', target: themeModeGroup, clientX: 60, clientY: 40 });
   assert.equal(lockTip.hidden, false);
   assert.ok(lockTipText.textContent.includes('其他'));

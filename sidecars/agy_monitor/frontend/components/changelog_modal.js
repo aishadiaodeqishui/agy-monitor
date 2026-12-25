@@ -13,6 +13,16 @@
 
 const BUILTIN_CHANGELOG_ENTRIES = Object.freeze([
   {
+    version: "1.6.6",
+    date: "2026-12-25",
+    title: "适配 Antigravity 2.43.1 双槽统一凭据切号 & 移除主窗汉化注入并自动跟随官方语言设置",
+    items: [
+      "【适配 Antigravity 2.43.1 双槽统一凭据（修复账号无法识别与切号失败）】Windows `AgyAccountTool.cs` (v2.2.0) 与 macOS/Linux `account_driver_posix.mjs` / `switch_worker.mjs` 全面支持 `slottedTokenStorage` 双槽体系（`~/.gemini/antigravity-unified-session` 标志、统一槽 `gemini:antigravity-unified` / `jetski-standalone-oauth-token-unified` / `antigravity-oauth-token-unified` 与旧版槽位）；`--cred-read auto` 精准识别当前活跃槽，切号采用「先原子写入校验目标槽 → 再翻转槽位标志并清理非活跃槽」与双槽快照回滚；`accounts.mjs` 完整保留 `\"unified\": true`、切号前同步本机活跃凭据，并优先使用 Unified OAuth Client 及兼容 HTTP `400 unauthorized_client` 自动回退刷新。",
+      "【移除主窗口语言切换/汉化注入，改为自动跟随 Antigravity 官方语言设置（原生 HUD v2.8.0）】鉴于官方客户端已正式提供内置语言设置，移除美化页「主窗口语言」开关、`POST /api/language`、旧版词典（`host_i18n.mjs` / `host_i18n_dict.json`）、CDP DOM 汉化替换与 `app.asar` 内的 `window.chrome.i18n` 拦截，并自动清理残留的 `native_host_i18n.js` / `official_i18n_meta.json`。",
+      "【AGY 控制台与状态栏实时跟随官方语言】新增 `host_locale.mjs` 零写入 `mtime:size` 缓存监听 `app_storage.json[\"agy.locale\"]`（未设置/`auto` 时回退跟随系统/浏览器语言，`zh*` 映射简体中文，其余映射 English）；控制台界面、桌宠与原生状态栏胶囊随 Antigravity 官方语言变更自动热切换。",
+    ],
+  },
+  {
     version: "1.6.5",
     date: "2026-12-20",
     title: "默认关闭输入框状态栏（零托盘常驻）& 彻底修复桌面伴侣关闭/切换模式残留",

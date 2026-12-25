@@ -915,21 +915,7 @@ export const DICT = Object.freeze({
     'theme.ambient.tag.maple': '搭秋叶 · 风掀飞',
     'theme.ambient.tag.meteor': '极光环 · 召流星',
     'theme.ambient.tag.matrix': '扫描线 · HUD框',
-    'theme.languageTitle': '主窗口语言',
-    'theme.languageSub': '优先使用客户端自带官方多语言包，旧版自动回退兼容汉化',
-    'theme.languageSelectAria': '选择 Antigravity 官方语言包',
-    'theme.languageEngineOfficialLive': '官方语言包 · {count} 语种',
-    'theme.languageHintOfficialLive': '{ver} 原生内置词库，免解包安全加载并支持热切换',
-    'theme.languageEngineOfficialPending': '官方语言包 · 重启生效',
-    'theme.languageHintOfficialPending': '已检测到 {ver} 内置 {count} 种官方语言，启用原生注入并重启后生效（当前由旧版兜底）',
-    'theme.languageEngineLegacy': '旧版兼容汉化',
-    'theme.languageHintLegacy': '当前客户端未检测到官方语言包，自动保持旧版 DOM 汉化不变',
-    'theme.languageSavedOfficialLive': '已切换官方语言包为：{lang}（主窗口正在热刷新生效）',
-    'theme.languageSavedOfficialPending': '已保存官方语言为「{lang}」（启用原生注入并重启 Antigravity 后启用官方语言包）',
-    'theme.languageSaved': '已切换主窗口语言为：{lang}',
-    'theme.languageSavedWaitCdp': '已保存语言「{lang}」，连接主窗口后自动生效',
-    'theme.languageSaveFailed': '保存语言设置失败',
-    'theme.antiBanBanner': '防封模式已开启：已切换为零侵入「贴背透明」与「旧版浮窗」并还原原版 app.asar，宿主注入与主窗汉化已禁用。',
+    'theme.antiBanBanner': '防封模式已开启：已切换为零侵入「贴背透明」与「旧版浮窗」并还原原版 app.asar，宿主注入已禁用。',
     'accounts.antiBanBanner': '防封模式已开启：关闭防封模式才可使用多账号功能，请前往「其他」页修改防封模式等级。',
     'accounts.antiBanGateTitle': '关闭防封模式才可使用',
     'accounts.antiBanGateDesc': '当前防封模式已锁定多账号 OAuth 授权、凭证导入与自动切号；如需使用，请前往「其他」页关闭防封模式。',
@@ -945,9 +931,6 @@ export const DICT = Object.freeze({
     'theme.boundaryBackdropBadge': '三方案可选',
     'theme.boundaryWallpaperDesc':
       '默认方案三复用 app.asar 持久化钩子注入全窗纯 CSS 壁纸（免快捷方式、文字 100% 锐利、留存原版备份且支持一键还原）；如需零改包也可随时切至方案一（外置贴背微透窗）或方案二（纯 CDP 注入）。',
-    'theme.boundaryLangLabel': 'Antigravity 宿主界面汉化',
-    'theme.boundaryLangDesc':
-      '上方语言开关仅切换 Antigravity 宿主界面文案（不改 app.asar，通过 CDP 内存无损词典替换，切回 English 即秒还原）；AGY 控制台本身固定显示简体中文。',
   }),
 
   en: Object.freeze({
@@ -1866,21 +1849,7 @@ export const DICT = Object.freeze({
     'theme.ambient.tag.maple': 'Leaves · Gusts',
     'theme.ambient.tag.meteor': 'Aurora · Meteors',
     'theme.ambient.tag.matrix': 'Scan · HUD Frame',
-    'theme.languageTitle': 'Host UI Language',
-    'theme.languageSub': 'Prefers official built-in language packs with automatic legacy fallback',
-    'theme.languageSelectAria': 'Select official Antigravity language pack',
-    'theme.languageEngineOfficialLive': 'Official Pack · {count} Locales',
-    'theme.languageHintOfficialLive': '{ver} built-in catalog, zero-unpack safe hot-switch',
-    'theme.languageEngineOfficialPending': 'Official Pack · Restart AGY',
-    'theme.languageHintOfficialPending': 'Detected {count} official locales in {ver}; enable native hook & restart to activate (legacy fallback active)',
-    'theme.languageEngineLegacy': 'Legacy Compatibility',
-    'theme.languageHintLegacy': 'Official language pack not found in this client version; keeping legacy DOM localization',
-    'theme.languageSavedOfficialLive': 'Switched official language pack to: {lang} (reloading host UI)',
-    'theme.languageSavedOfficialPending': 'Saved official language "{lang}" (enable native hook & restart Antigravity to activate)',
-    'theme.languageSaved': 'Switched Antigravity host UI language to: {lang}',
-    'theme.languageSavedWaitCdp': 'Saved host language "{lang}" (auto-applies once Antigravity runs with CDP Mode 2)',
-    'theme.languageSaveFailed': 'Failed to save language preference',
-    'theme.antiBanBanner': 'Anti-Ban Mode active: switched to zero-invasive Mode 1 Backdrop & Legacy UIA HUD and restored stock app.asar; host injection & host localization are disabled.',
+    'theme.antiBanBanner': 'Anti-Ban Mode active: switched to zero-invasive Mode 1 Backdrop & Legacy UIA HUD and restored stock app.asar; host injection is disabled.',
     'accounts.antiBanBanner': 'Anti-Ban Mode active: disable Anti-Ban Mode in the Other tab to use multi-account features.',
     'accounts.antiBanGateTitle': 'Disable Anti-Ban Mode to Use',
     'accounts.antiBanGateDesc': 'Multi-account OAuth capture, token import, and auto-switching are locked by Anti-Ban Mode. Go to the Other tab and disable Anti-Ban Mode to unlock.',
@@ -1896,9 +1865,6 @@ export const DICT = Object.freeze({
     'theme.boundaryBackdropBadge': '3 Render Modes',
     'theme.boundaryWallpaperDesc':
       'Mode 3 (default) shares the persistent app.asar hook for crisp pure-CSS wallpaper with clean backup & one-click restore; Mode 1 (external behind-window companion) and Mode 2 (CDP pure CSS) leave app.asar untouched.',
-    'theme.boundaryLangLabel': 'Antigravity Host UI Localization',
-    'theme.boundaryLangDesc':
-      'The language switch above translates Antigravity host UI in memory via CDP without touching app.asar (instant revert to English), while AGY Console stays fixed in Simplified Chinese.',
   }),
 });
 
@@ -1927,7 +1893,22 @@ export const HOST_UI_DICTIONARY = Object.freeze({
 let activeLang = DEFAULT_LANG;
 
 export function normalizeLang(lang) {
-  return lang === 'en' ? 'en' : DEFAULT_LANG;
+  if (typeof lang !== 'string') return DEFAULT_LANG;
+  const clean = lang.trim().replace(/_/g, '-');
+  if (!clean || clean.toLowerCase() === 'auto') return DEFAULT_LANG;
+  return /^zh(?:-|$)/i.test(clean) ? 'zh-CN' : 'en';
+}
+
+export function resolveFollowHostLanguage(hostLocale, browserLocale = '') {
+  const cleanHost = typeof hostLocale === 'string' ? hostLocale.trim().replace(/_/g, '-') : '';
+  if (cleanHost && cleanHost.toLowerCase() !== 'auto') {
+    return normalizeLang(cleanHost);
+  }
+  const cleanBrowser = typeof browserLocale === 'string' ? browserLocale.trim().replace(/_/g, '-') : '';
+  if (cleanBrowser && cleanBrowser.toLowerCase() !== 'auto') {
+    return normalizeLang(cleanBrowser);
+  }
+  return DEFAULT_LANG;
 }
 
 export function setLanguage(lang) {

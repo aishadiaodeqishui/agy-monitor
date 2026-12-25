@@ -26,11 +26,19 @@ import {
   runSwitchTransaction,
 } from '../sidecars/agy_monitor/accounts/switch_worker.mjs';
 import {
+  LEGACY_CRED_TARGET,
+  LEGACY_CRED_USER,
+  UNIFIED_CRED_TARGET,
+  UNIFIED_CRED_USER,
   buildCockpitCredentialPayload,
   checkCrossAccountCollision,
   createAccountManager,
   createPlatformAccountDriver,
   ensureAccountTool,
+  isUnifiedCredential,
+  normalizeCredentialObject,
+  parseImportPayload,
+  refreshAccessTokenForCredential,
 } from '../sidecars/agy_monitor/backend/accounts.mjs';
 import {
   completeLiveHotSwapSync,
@@ -644,4 +652,303 @@ test('instant hot-swap (无感秒切高危): payload writer_id, LS HasAuthToken 
   assert.equal(daemonCalls.length, 0, 'instant rollback must NOT invoke restart daemon');
   assert.equal(liveApplyCalls.length, 2);
   assert.equal(JSON.parse(liveCred).id_token_email, 'alice@gmail.com');
+});
+
+test('Antigravity 2.43+ dual-slot unified credentials: detection, payload preservation, HTTP 400 unauthorized_client refresh, POSIX/worker switch & rollback, and AgyAccountTool guards', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-unified-slot-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. normalizeCredentialObject, parseImportPayload, and buildCockpitCredentialPayload preserve `unified: true`
+  const unifiedRaw = {
+    token: {
+      access_token: 'ya29.uni',
+      token_type: 'Bearer',
+      refresh_token: '1//0eUNIFIED_RT_123456',
+      expiry: '2026-12-26T00:00:00.000000Z',
+    },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: 'unified.user@gmail.com',
+  };
+  const normUni = normalizeCredentialObject(unifiedRaw);
+  assert.equal(normUni.credObj.unified, true);
+  assert.equal(isUnifiedCredential(normUni.credObj), true);
+
+  const importedUni = parseImportPayload(JSON.stringify(unifiedRaw));
+  assert.equal(importedUni.ok, true);
+  assert.equal(importedUni.items[0].credTarget, UNIFIED_CRED_TARGET);
+  assert.equal(importedUni.items[0].credUserName, UNIFIED_CRED_USER);
+  assert.equal(JSON.parse(importedUni.items[0].credJson).unified, true);
+
+  const builtUniRestart = buildCockpitCredentialPayload(unifiedRaw, { targetEmail: 'unified.user@gmail.com' });
+  assert.equal(builtUniRestart.unified, true);
+  assert.equal(builtUniRestart.payload.unified, true);
+  assert.equal(builtUniRestart.payload.id_token_email, 'unified.user@gmail.com');
+
+  const builtUniHot = buildCockpitCredentialPayload(unifiedRaw, {
+    hotSwap: true,
+    targetEmail: 'unified.user@gmail.com',
+  });
+  assert.equal(builtUniHot.unified, true);
+  assert.equal(builtUniHot.payload.unified, true);
+  assert.ok(builtUniHot.payload.writer_id && builtUniHot.payload.writer_id.length >= 32);
+
+  // Legacy credentials must stay strictly without `unified` key
+  const builtLegacy = buildCockpitCredentialPayload({
+    token: { access_token: 'ya29.leg', refresh_token: '1//0eLEGACY_RT', expiry: '2026-12-26T00:00:00Z' },
+  });
+  assert.equal(builtLegacy.unified, false);
+  assert.equal('unified' in builtLegacy.payload, false);
+
+  // 2. Unified token refresh prioritizes unifiedClientId and retries across HTTP 400 unauthorized_client
+  const triedClients = [];
+  const refreshed = await refreshAccessTokenForCredential(
+    {
+      token: { refresh_token: '1//0eUNIFIED_RT_123456', expiry: '1970-01-01T00:00:00Z' },
+      auth_method: 'consumer',
+      unified: true,
+    },
+    {
+      nowMs: Date.parse('2026-12-25T12:00:00Z'),
+      preferredClientId: '1071006060591-legacy.apps.googleusercontent.com',
+      oauthClient: {
+        clientId: '1071006060591-legacy.apps.googleusercontent.com',
+        clientSecret: 'legacy-sec',
+        unifiedClientId: '884354919052-unified.apps.googleusercontent.com',
+        candidateClients: [
+          { clientId: '1071006060591-legacy.apps.googleusercontent.com', clientSecret: 'legacy-sec', candidateSecrets: ['legacy-sec'] },
+          { clientId: '884354919052-unified.apps.googleusercontent.com', clientSecret: 'uni-sec', candidateSecrets: ['uni-sec'] },
+        ],
+      },
+      fetchImpl: async (_url, opts) => {
+        const params = new URLSearchParams(opts.body);
+        const cid = params.get('client_id');
+        triedClients.push(cid);
+        if (cid !== '884354919052-unified.apps.googleusercontent.com') {
+          return {
+            ok: false,
+            status: 400,
+            text: async () => JSON.stringify({ error: 'unauthorized_client', error_description: 'Unauthorized' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            access_token: 'ya29.refreshed_unified',
+            expires_in: 3600,
+            token_type: 'Bearer',
+          }),
+        };
+      },
+    },
+  );
+  assert.equal(triedClients[0], '884354919052-unified.apps.googleusercontent.com');
+  assert.equal(refreshed.matchedClientId, '884354919052-unified.apps.googleusercontent.com');
+  assert.equal(refreshed.credObj.unified, true);
+
+  // Even without unifiedClientId hint, HTTP 400 unauthorized_client falls through to the matching client
+  const fallbackTried = [];
+  const refreshedFallback = await refreshAccessTokenForCredential(
+    {
+      token: { refresh_token: '1//0eUNIFIED_RT_123456', expiry: '1970-01-01T00:00:00Z' },
+      auth_method: 'consumer',
+      unified: true,
+    },
+    {
+      nowMs: Date.parse('2026-12-25T12:00:00Z'),
+      oauthClient: {
+        clientId: '111111111111-wrong.apps.googleusercontent.com',
+        clientSecret: 'wrong-sec',
+        candidateClients: [
+          { clientId: '111111111111-wrong.apps.googleusercontent.com', clientSecret: 'wrong-sec', candidateSecrets: ['wrong-sec'] },
+          { clientId: '222222222222-right.apps.googleusercontent.com', clientSecret: 'right-sec', candidateSecrets: ['right-sec'] },
+        ],
+      },
+      fetchImpl: async (_url, opts) => {
+        const cid = new URLSearchParams(opts.body).get('client_id');
+        fallbackTried.push(cid);
+        if (cid !== '222222222222-right.apps.googleusercontent.com') {
+          return {
+            ok: false,
+            status: 400,
+            text: async () => JSON.stringify({ error: 'unauthorized_client' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: 'ya29.ok_after_400', expires_in: 3600, token_type: 'Bearer' }),
+        };
+      },
+    },
+  );
+  assert.equal(refreshedFallback.matchedClientId, '222222222222-right.apps.googleusercontent.com');
+  assert.ok(fallbackTried.includes('222222222222-right.apps.googleusercontent.com'));
+
+  // 3. POSIX driver dual-slot read/write/switch/rollback (unified <-> legacy + antigravity-unified-session flag)
+  const fakeKeyring = new Map();
+  const runSpawnMock = (cmd, args, opts) => {
+    if (cmd === 'secret-tool' && args[0] === '--version') return { status: 0, stdout: '0.20', stderr: '' };
+    if (cmd === 'secret-tool' && args[0] === 'lookup') {
+      const key = `${args[2]}:${args[4]}`;
+      if (!fakeKeyring.has(key)) return { status: 1, stdout: '', stderr: '' };
+      return { status: 0, stdout: fakeKeyring.get(key), stderr: '' };
+    }
+    if (cmd === 'secret-tool' && args[0] === 'store') {
+      const key = `${args[3]}:${args[5]}`;
+      fakeKeyring.set(key, Buffer.isBuffer(opts.input) ? opts.input.toString('utf8') : String(opts.input || ''));
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    if (cmd === 'secret-tool' && args[0] === 'clear') {
+      const key = `${args[2]}:${args[4]}`;
+      fakeKeyring.delete(key);
+      return { status: 0, stdout: '', stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  const posixHome = path.join(root, 'posix-home');
+  const posixGemini = path.join(posixHome, '.gemini');
+  fs.mkdirSync(path.join(posixGemini, 'antigravity-cli'), { recursive: true });
+  const posixDriver = createPosixAccountDriver(null, null, {
+    platform: 'linux',
+    home: posixHome,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/bus' },
+    runSpawn: runSpawnMock,
+  });
+
+  // Seed active Antigravity 2.43+ unified session in keyring + marker file
+  const uniJson = JSON.stringify(unifiedRaw);
+  fakeKeyring.set(UNIFIED_CRED_TARGET, uniJson);
+  fs.writeFileSync(path.join(posixGemini, 'antigravity-unified-session'), '', 'utf8');
+
+  const liveUni = await posixDriver.readLiveCredential();
+  assert.equal(liveUni.found, true);
+  assert.equal(liveUni.slot, 'unified');
+  assert.equal(liveUni.unified, true);
+  assert.equal(liveUni.credTarget, UNIFIED_CRED_TARGET);
+  assert.equal(JSON.parse(liveUni.credJson).id_token_email, 'unified.user@gmail.com');
+
+  // Switch from Unified -> Legacy via live transaction: writes legacy slot, removes flag & unified slot
+  const legacyJson = JSON.stringify({
+    token: { access_token: 'ya29.leg', token_type: 'Bearer', refresh_token: '1//0eLEG_RT_999', expiry: '2026-12-26T00:00:00.000000Z' },
+    auth_method: 'consumer',
+    id_token_email: 'legacy.user@gmail.com',
+  });
+  const payloadFile = path.join(root, 'payload_to_legacy.dat');
+  const backupFile = path.join(root, 'backup_unified.dat');
+  const txFile = path.join(root, 'tx_to_legacy.json');
+  fs.writeFileSync(
+    payloadFile,
+    await posixDriver.protectSecret(
+      JSON.stringify({
+        credTarget: LEGACY_CRED_TARGET,
+        credUserName: LEGACY_CRED_USER,
+        unified: false,
+        credJson: legacyJson,
+      }),
+    ),
+    'utf8',
+  );
+  fs.writeFileSync(
+    txFile,
+    JSON.stringify({
+      id: 'tx_u2l',
+      mode: 'switch',
+      targetEmail: 'legacy.user@gmail.com',
+      payloadFile,
+      backupFile,
+    }),
+    'utf8',
+  );
+  await posixDriver.applyLiveTransaction(txFile);
+
+  assert.equal(fs.existsSync(path.join(posixGemini, 'antigravity-unified-session')), false, 'switching to legacy must remove unified flag');
+  assert.equal(fakeKeyring.has(UNIFIED_CRED_TARGET), false, 'switching to legacy must clear unified keyring slot');
+  assert.equal(fakeKeyring.get(LEGACY_CRED_TARGET), legacyJson);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'jetski-standalone-oauth-token')), true);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'jetski-standalone-oauth-token-unified')), false);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'antigravity-cli', 'antigravity-oauth-token')), true);
+
+  const liveAfterLegacy = await posixDriver.readLiveCredential();
+  assert.equal(liveAfterLegacy.found, true);
+  assert.equal(liveAfterLegacy.slot, 'legacy');
+  assert.equal(liveAfterLegacy.unified, false);
+  assert.equal(JSON.parse(liveAfterLegacy.credJson).id_token_email, 'legacy.user@gmail.com');
+
+  // Rollback restores unified slot + antigravity-unified-session marker and removes legacy slot
+  const rbTxFile = path.join(root, 'tx_rb_unified.json');
+  fs.writeFileSync(
+    rbTxFile,
+    JSON.stringify({
+      id: 'tx_rb_u',
+      mode: 'rollback',
+      restoreBackupFile: backupFile,
+    }),
+    'utf8',
+  );
+  await posixDriver.applyLiveTransaction(rbTxFile);
+
+  assert.equal(fs.existsSync(path.join(posixGemini, 'antigravity-unified-session')), true, 'rollback must restore unified flag');
+  assert.equal(fakeKeyring.get(UNIFIED_CRED_TARGET), uniJson);
+  assert.equal(fakeKeyring.has(LEGACY_CRED_TARGET), false);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'jetski-standalone-oauth-token-unified')), true);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'jetski-standalone-oauth-token')), false);
+
+  // 4. AccountManager captures & switches seamlessly between Unified and Legacy accounts, preserving live unified credential before switching away
+  const mgrPaths = resolvePaths({
+    appDataDir: path.join(root, 'mgr-appdata'),
+    geminiConfigDir: path.join(root, 'mgr-config'),
+    pluginDataDir: path.join(root, 'mgr-plugin-data'),
+  });
+  const mgrStorage = createStorage(mgrPaths);
+  const mgr = createAccountManager({
+    paths: mgrPaths,
+    storage: mgrStorage,
+    driver: posixDriver,
+    hotSwapSyncFn: async (args) => ({
+      ok: true,
+      noLiveHub: false,
+      email: args.targetEmail,
+      models: ['Gemini 4'],
+      modelCount: 1,
+      uiSynced: true,
+      uiSyncReason: '',
+    }),
+  });
+
+  // Currently active in fakeKeyring is unified.user@gmail.com (unified slot)
+  const capRes = await mgr.captureCurrentAccount({ remark: 'Unified' });
+  assert.equal(capRes.ok, true);
+  assert.equal(capRes.account.email, 'unified.user@gmail.com');
+  assert.equal(capRes.account.isCurrent, true);
+
+  const impLeg = await mgr.importAccounts({ rawInput: legacyJson });
+  assert.equal(impLeg.ok, true);
+  await mgr.updateAccountSettings({ instantHotSwitch: true });
+
+  // Hot-swap Unified -> Legacy
+  const swToLeg = await mgr.switchAccount({ accountId: impLeg.accounts[0].id });
+  assert.equal(swToLeg.ok, true);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'antigravity-unified-session')), false);
+  assert.equal((await mgr.listAccounts()).currentEmail, 'legacy.user@gmail.com');
+
+  // Hot-swap Legacy -> Unified
+  const swBackUni = await mgr.switchAccount({ accountId: capRes.account.id });
+  assert.equal(swBackUni.ok, true);
+  assert.equal(fs.existsSync(path.join(posixGemini, 'antigravity-unified-session')), true);
+  assert.equal(JSON.parse(fakeKeyring.get(UNIFIED_CRED_TARGET)).unified, true);
+  assert.equal((await mgr.listAccounts()).currentEmail, 'unified.user@gmail.com');
+
+  // 5. Static guards on AgyAccountTool.cs for dual-slot unified support
+  const csSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'sidecars/agy_monitor/accounts/AgyAccountTool.cs'),
+    'utf8',
+  );
+  assert.ok(csSource.includes('gemini:antigravity-unified'));
+  assert.ok(csSource.includes('antigravity-unified-session'));
+  assert.ok(csSource.includes('jetski-standalone-oauth-token-unified'));
+  assert.ok(csSource.includes('antigravity-oauth-token-unified'));
+  assert.ok(csSource.includes('SetUnifiedFlag'));
 });

@@ -20,8 +20,15 @@ import { fileURLToPath } from 'node:url';
 import {
   ACTIVE_KEYRING_ACCOUNT,
   ACTIVE_KEYRING_SERVICE,
+  CLI_SESSION_FILE,
+  CLI_UNIFIED_SESSION_FILE,
+  DESKTOP_FALLBACK_FILE,
+  DESKTOP_UNIFIED_FALLBACK_FILE,
+  UNIFIED_KEYRING_ACCOUNT,
+  UNIFIED_SESSION_FLAG_FILE,
   applyAppStorageOnboarding,
   createPosixKeychainClient,
+  detectUnifiedCredentialSlot,
   openAes256Gcm,
   readAppStorageOnboarding,
   sealAes256Gcm,
@@ -363,33 +370,91 @@ function applyPosixTransaction(tx, { platform, env, home, runSpawn }) {
     ? loadHeadlessFileMasterKey(tx.headlessKeyPath)
     : keychain.getOrCreateVaultMasterKey();
   const geminiDir = tx.geminiDir || path.join(home, '.gemini');
-  const fallbackPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
+  const unifiedFlagPath = path.join(geminiDir, UNIFIED_SESSION_FLAG_FILE);
+  const legacyFallbackPath = path.join(geminiDir, DESKTOP_FALLBACK_FILE);
+  const unifiedFallbackPath = path.join(geminiDir, DESKTOP_UNIFIED_FALLBACK_FILE);
   const cliDir = path.join(geminiDir, 'antigravity-cli');
-  const cliPath = isHeadlessFileMode || fs.existsSync(cliDir) ? path.join(cliDir, 'antigravity-oauth-token') : '';
+  const cliActive = isHeadlessFileMode || fs.existsSync(cliDir);
+  const legacyCliPath = cliActive ? path.join(cliDir, CLI_SESSION_FILE) : '';
+  const unifiedCliPath = cliActive ? path.join(cliDir, CLI_UNIFIED_SESSION_FILE) : '';
+
+  const setUnifiedFlagSync = (present) => {
+    if (present) {
+      fs.mkdirSync(geminiDir, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(unifiedFlagPath)) {
+        atomicWriteUtf8Sync(unifiedFlagPath, '');
+      }
+    } else {
+      try {
+        if (fs.existsSync(unifiedFlagPath)) fs.unlinkSync(unifiedFlagPath);
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   const captureSnapshot = () => {
     const rawKeyring = keychain ? keychain.readSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT) : null;
+    const rawUnifiedKeyring = keychain ? keychain.readSecret(ACTIVE_KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT) : null;
     const onboarding = readAppStorageOnboarding(tx.roamingDir);
     return {
+      unifiedFlagPresent: fs.existsSync(unifiedFlagPath),
       keyring: rawKeyring !== null ? { exists: true, value: rawKeyring } : { exists: false, value: '' },
-      desktopFallback: captureFileTextSafe(fallbackPath),
-      cliSessionPath: cliPath,
-      cliSession: cliPath ? captureFileTextSafe(cliPath) : null,
+      unifiedKeyring:
+        rawUnifiedKeyring !== null ? { exists: true, value: rawUnifiedKeyring } : { exists: false, value: '' },
+      desktopFallback: captureFileTextSafe(legacyFallbackPath),
+      unifiedDesktopFallback: captureFileTextSafe(unifiedFallbackPath),
+      cliSessionPath: legacyCliPath,
+      cliSession: legacyCliPath ? captureFileTextSafe(legacyCliPath) : null,
+      unifiedCliSessionPath: unifiedCliPath,
+      unifiedCliSession: unifiedCliPath ? captureFileTextSafe(unifiedCliPath) : null,
       onboardingBackup: onboarding ? { email: onboarding.email, isGcpTos: onboarding.isGcpTos } : null,
     };
   };
 
   const restoreSnapshot = (snap) => {
     if (!snap) return;
-    if (keychain && snap.keyring?.exists) {
-      keychain.writeSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT, snap.keyring.value, {
-        label: 'Antigravity OAuth Credential',
-      });
+    const hasDualSlot = typeof snap.unifiedFlagPresent === 'boolean' || Boolean(snap.unifiedKeyring);
+    const wantUnified = Boolean(snap.unifiedFlagPresent);
+    if (keychain) {
+      if (snap.keyring?.exists) {
+        keychain.writeSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT, snap.keyring.value, {
+          label: 'Antigravity OAuth Credential',
+        });
+      } else if (hasDualSlot && wantUnified) {
+        keychain.deleteSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT);
+      }
+      if (snap.unifiedKeyring?.exists) {
+        keychain.writeSecret(ACTIVE_KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT, snap.unifiedKeyring.value, {
+          label: 'Antigravity OAuth Credential',
+        });
+      } else if (!wantUnified) {
+        keychain.deleteSecret(ACTIVE_KEYRING_SERVICE, UNIFIED_KEYRING_ACCOUNT);
+      }
     }
-    if (snap.desktopFallback) restoreFileTextSafe(fallbackPath, snap.desktopFallback);
-    if (snap.cliSession && (snap.cliSessionPath || cliPath)) {
-      restoreFileTextSafe(snap.cliSessionPath || cliPath, snap.cliSession);
+    if (snap.desktopFallback) restoreFileTextSafe(legacyFallbackPath, snap.desktopFallback);
+    if (snap.unifiedDesktopFallback) {
+      restoreFileTextSafe(unifiedFallbackPath, snap.unifiedDesktopFallback);
+    } else if (!hasDualSlot) {
+      try {
+        if (fs.existsSync(unifiedFallbackPath)) fs.unlinkSync(unifiedFallbackPath);
+      } catch {
+        // ignore
+      }
     }
+    if (snap.cliSession && (snap.cliSessionPath || legacyCliPath)) {
+      restoreFileTextSafe(snap.cliSessionPath || legacyCliPath, snap.cliSession);
+    }
+    if (snap.unifiedCliSession && (snap.unifiedCliSessionPath || unifiedCliPath)) {
+      restoreFileTextSafe(snap.unifiedCliSessionPath || unifiedCliPath, snap.unifiedCliSession);
+    } else if (!hasDualSlot && unifiedCliPath) {
+      try {
+        if (fs.existsSync(unifiedCliPath)) fs.unlinkSync(unifiedCliPath);
+      } catch {
+        // ignore
+      }
+    }
+    setUnifiedFlagSync(wantUnified);
     if (snap.onboardingBackup?.email && tx.roamingDir) {
       applyAppStorageOnboarding(tx.roamingDir, snap.onboardingBackup);
     }
@@ -438,8 +503,20 @@ function applyPosixTransaction(tx, { platform, env, home, runSpawn }) {
       }
     }
 
+    const targetUnified = detectUnifiedCredentialSlot(credJson, {
+      credTarget: payload?.credTarget,
+      credUserName: payload?.credUserName,
+      unified: typeof payload?.unified === 'boolean' ? payload.unified : null,
+    });
+    const activeAccount = targetUnified ? UNIFIED_KEYRING_ACCOUNT : ACTIVE_KEYRING_ACCOUNT;
+    const inactiveAccount = targetUnified ? ACTIVE_KEYRING_ACCOUNT : UNIFIED_KEYRING_ACCOUNT;
+    const activeFallbackPath = targetUnified ? unifiedFallbackPath : legacyFallbackPath;
+    const inactiveFallbackPath = targetUnified ? legacyFallbackPath : unifiedFallbackPath;
+    const activeCliPath = targetUnified ? unifiedCliPath : legacyCliPath;
+    const inactiveCliPath = targetUnified ? legacyCliPath : unifiedCliPath;
+
     if (keychain) {
-      const writeRes = keychain.writeSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT, credJson, {
+      const writeRes = keychain.writeSecret(ACTIVE_KEYRING_SERVICE, activeAccount, credJson, {
         label: 'Antigravity OAuth Credential',
       });
       if (!writeRes.ok) {
@@ -447,24 +524,49 @@ function applyPosixTransaction(tx, { platform, env, home, runSpawn }) {
       }
 
       // Read-back verification
-      const readBack = keychain.readSecret(ACTIVE_KEYRING_SERVICE, ACTIVE_KEYRING_ACCOUNT);
+      const readBack = keychain.readSecret(ACTIVE_KEYRING_SERVICE, activeAccount);
       if (!readBack || unwrapGoKeyringPayload(readBack).trim() !== credJson) {
         throw new Error('系统密钥库回读校验不一致');
       }
     }
 
-    atomicWriteUtf8Sync(fallbackPath, credJson);
+    atomicWriteUtf8Sync(activeFallbackPath, credJson);
     tx.desktopFallbackSynced = true;
-    if (cliPath) {
-      atomicWriteUtf8Sync(cliPath, credJson);
+    tx.targetSlot = targetUnified ? 'unified' : 'legacy';
+    if (activeCliPath) {
+      atomicWriteUtf8Sync(activeCliPath, credJson);
       tx.cliSessionSynced = true;
       if (isHeadlessFileMode) {
-        const readBackCli = fs.readFileSync(cliPath, 'utf8').trim();
+        const readBackCli = fs.readFileSync(activeCliPath, 'utf8').trim();
         if (readBackCli !== credJson) {
           throw new Error('无桌面 Linux 凭据文件回读校验不一致');
         }
       }
     }
+
+    // Atomically flip unified session flag AFTER target slot is verified, then clean inactive slot
+    setUnifiedFlagSync(targetUnified);
+    tx.unifiedFlagSynced = true;
+    if (keychain) {
+      try {
+        keychain.deleteSecret(ACTIVE_KEYRING_SERVICE, inactiveAccount);
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    try {
+      if (fs.existsSync(inactiveFallbackPath)) fs.unlinkSync(inactiveFallbackPath);
+    } catch {
+      // ignore
+    }
+    if (inactiveCliPath) {
+      try {
+        if (fs.existsSync(inactiveCliPath)) fs.unlinkSync(inactiveCliPath);
+      } catch {
+        // ignore
+      }
+    }
+
     if (tx.onboardingSync?.email && tx.roamingDir) {
       const obRes = applyAppStorageOnboarding(tx.roamingDir, tx.onboardingSync);
       tx.onboardingSynced = Boolean(obRes.ok);

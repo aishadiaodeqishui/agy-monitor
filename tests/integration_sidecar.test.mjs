@@ -288,7 +288,7 @@ test('SidecarServer E2E: X-Sidecar-Token auth, Follow Latest anti-hijack, legacy
     });
 
   // 1. Auth enforcement & CORS preflight: POST without X-Sidecar-Token MUST return 401 with CORS, OPTIONS MUST return 204
-  const unauthRes = await jsonPost('/api/language', { language: 'en' }, false);
+  const unauthRes = await jsonPost('/api/preferences/lite-mode', { enabled: false }, false);
   assert.equal(unauthRes.status, 401);
   assert.equal(unauthRes.headers.get('access-control-allow-origin'), '*');
 
@@ -657,8 +657,18 @@ test('SidecarServer E2E: X-Sidecar-Token auth, Follow Latest anti-hijack, legacy
   ).json();
   assert.equal(delWpRes.ok, true);
 
-  const langRes = await (await jsonPost('/api/language', { language: 'en' })).json();
-  assert.equal(langRes.ok, true);
+  const removedLangRes = await jsonPost('/api/language', { language: 'en' });
+  assert.equal(removedLangRes.status, 404, 'Removed POST /api/language must return 404');
+
+  const prefsWithLocale = await (
+    await fetch(base + '/api/preferences', { headers: { 'X-Sidecar-Token': sidecarToken } })
+  ).json();
+  assert.ok(prefsWithLocale.language === 'zh-CN' || prefsWithLocale.language === 'en');
+  assert.equal(typeof prefsWithLocale.hostLocale, 'string');
+  assert.ok(
+    prefsWithLocale.languageSource === 'antigravity_settings' ||
+      prefsWithLocale.languageSource === 'system_auto',
+  );
 
   // 8. Mastery local-image preview endpoint (JSON dataUrl + raster-only guard)
   const sampleImgPath = path.join(root, 'preview_test.png');
